@@ -1,6 +1,6 @@
 [package]
 name = "foxterm"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Foxran terminal service: real PTYs (ConPTY on Windows) with a full terminal emulator, driven over local HTTP/WebSocket."
 license = "MIT"

@@ -88,6 +88,15 @@ async def open_session(body: OpenRequest) -> Dict[str, Any]:
     except service.TerminalServiceError as exc:
         raise _http_error(exc)
     logger.info("[终端] 操作员打开 %s：%s", info.get("id"), describe_argv(place.argv))
+    if place.shell_program:
+        from .tools import prepare_shell
+
+        try:
+            screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=40,
+                                           json={"idle_ms": max(cfg.wait_idle_ms, 1000), "timeout_ms": 20000})
+            info, _ = await prepare_shell(info, screen, place.shell_program, cfg)
+        except service.TerminalServiceError as exc:
+            logger.warning("[终端] %s 准备 shell 失败: %s", info.get("id"), exc)
     return info
 
 

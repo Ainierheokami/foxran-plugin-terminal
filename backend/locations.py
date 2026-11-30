@@ -34,6 +34,7 @@ class Place:
     workspace: Any = None
     env: Dict[str, str] = field(default_factory=dict)
     display_cwd: str = ""
+    shell_program: str = ""       # 开的是 shell 时，shell 程序名（装提示符钩子用）；跑指定程序时为空
 
 
 def _is_windows() -> bool:
@@ -58,7 +59,7 @@ def ssh_place(target_name: str, cwd: str, command: str, cfg: TerminalConfig) -> 
 
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     return Place(kind="ssh", label=target.label(), argv=argv, cwd=str(TMP_DIR), target=target,
-                 display_cwd=directory or "~")
+                 display_cwd=directory or "~", shell_program="" if command else cfg.shell_unix[0])
 
 
 def project_place(workspace: Any, cwd: str, command: str, cfg: TerminalConfig) -> Place:
@@ -76,7 +77,7 @@ def project_place(workspace: Any, cwd: str, command: str, cfg: TerminalConfig) -
         tail = ["bash", "-lic", command] if command else list(cfg.shell_unix)
         argv = ["wsl.exe", "-d", location.distro, "--cd", linux_dir, "--exec", *tail]
         return Place(kind="project", label=label, argv=argv, cwd=str(Path.home()), workspace=workspace,
-                     display_cwd=linux_dir)
+                     display_cwd=linux_dir, shell_program="" if command else cfg.shell_unix[0])
     directory = workspace.resolve(cwd) if cwd else workspace.root
     if not Path(directory).is_dir():
         raise LocationError(f"目录不存在：{cwd}")
@@ -88,7 +89,7 @@ def project_place(workspace: Any, cwd: str, command: str, cfg: TerminalConfig) -
         argv = ["bash", "-lc", command] if command else list(cfg.shell_unix)
         kind = "bash"
     return Place(kind="project", label=label, argv=argv, cwd=str(directory), shell_kind=kind,
-                 workspace=workspace, display_cwd=str(directory))
+                 workspace=workspace, display_cwd=str(directory), shell_program="" if command else argv[0])
 
 
 def host_place(cwd: str, command: str, cfg: TerminalConfig) -> Place:
@@ -103,7 +104,8 @@ def host_place(cwd: str, command: str, cfg: TerminalConfig) -> Place:
     else:
         argv = ["bash", "-lc", command] if command else list(cfg.shell_unix)
         kind = "bash"
-    return Place(kind="host", label="本机", argv=argv, cwd=str(directory), shell_kind=kind, display_cwd=str(directory))
+    return Place(kind="host", label="本机", argv=argv, cwd=str(directory), shell_kind=kind, display_cwd=str(directory),
+                 shell_program="" if command else argv[0])
 
 
 def available_places() -> List[Dict[str, Any]]:

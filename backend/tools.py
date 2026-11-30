@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from app.logger import setup_logger
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult
 
-from . import service
+from . import service, shell
 from .config import TerminalConfig, load_config
 from .locations import LocationError, describe_argv, project_place, ssh_place
 
@@ -103,31 +103,61 @@ def _label(info: Dict[str, Any]) -> str:
     return "｜".join(parts)
 
 
-def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "") -> str:
+def _moving(screen: Dict[str, Any]) -> str:
+    rows = screen.get("moving_rows") or []
+    if not rows:
+        return ""
+    parts = [f"第 {int(r.get('row', 0)) + 1} 行『{str(r.get('text') or '').strip()[:80]}』" for r in rows[:3]]
+    more = int(screen.get("moving_rows_total") or len(rows)) - len(parts)
+    return "、".join(parts) + (f" 等 {len(parts) + more} 行" if more > 0 else "")
+
+
+def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "", command_mode: bool = False) -> str:
     waited = screen.get("waited_ms")
     took = f"，用时 {waited / 1000:.1f} 秒" if waited is not None else ""
+    unchanged = f"{screen.get('unchanged_ms', 0) / 1000:.1f}"
+    moving = _moving(screen)
     if screen.get("exited"):
         code = screen.get("exit_code")
         return f"状态：程序已退出（退出码 {code if code is not None else '未知'}）{took}。终端已结束，需要的话重新 open。"
     if reason == "match":
         return f"状态：运行中，出现了「{pattern}」{took}"
+    if reason == "command_done":
+        code = screen.get("command_exit")
+        done = f"退出码 {code}" if code is not None else "回到了提示符"
+        return f"状态：命令已结束（{done}）{took}"
+    if reason == "command_idle":
+        return (f"状态：命令还没结束（没回到提示符），画面已 {unchanged} 秒没变{took}。"
+                "多半在等输入（看光标所在行的提示），也可能在安静地算。要回答就 send；要接着等就 wait，会一直等到命令结束。")
+    if reason == "partial":
+        return (f"状态：画面其余部分已稳定，只有 {moving} 还在动（转圈、进度条或计时）{took}。"
+                "要等它跑完：shell 里的命令用 wait（等命令结束），全屏程序用 wait_for 等某段文字出现。")
+    if reason == "refreshing":
+        return f"状态：全屏程序在定时刷新整个画面，这是其中一帧{took}。要等特定内容用 wait_for。"
     if reason == "idle":
-        return f"状态：运行中，画面 {screen.get('unchanged_ms', 0) / 1000:.1f} 秒没变{took}"
+        return f"状态：运行中，画面 {unchanged} 秒没变{took}"
     if reason == "timeout":
-        hint = f"还没出现「{pattern}」" if pattern else "画面还在变化（程序在跑，或有动画/进度条）"
-        return f"状态：运行中，等到上限{hint}{took}。可以再 wait，或先看下面的画面判断。"
-    return f"状态：运行中，画面已 {screen.get('unchanged_ms', 0) / 1000:.1f} 秒没变"
+        if pattern:
+            hint = f"还没出现「{pattern}」"
+        elif command_mode:
+            hint = "命令还在跑（没回到提示符）"
+        else:
+            hint = "画面还在变化"
+        where = f"；在动的是 {moving}" if moving else ""
+        follow = "再 wait 会接着等到命令结束" if command_mode and not pattern else "可以再 wait，或先看画面判断"
+        return f"状态：等到上限，{hint}{took}{where}。{follow}。"
+    return f"状态：运行中，画面已 {unchanged} 秒没变"
 
 
 def render(info: Dict[str, Any], screen: Dict[str, Any], *, reason: str = "", pattern: str = "",
-           history: int = 0, force: bool = False) -> str:
+           history: int = 0, force: bool = False, command_mode: bool = False) -> str:
     """Text for the model: header, state, lines that scrolled off since last time, the screen."""
     terminal_id = str(screen.get("id") or info.get("id"))
     lines = _screen_lines(screen)
     body = "\n".join(lines)
     digest = hashlib.sha1(body.encode("utf-8", "replace")).hexdigest()
     seen = _last_seen.get(terminal_id) or {}
-    out = [f"【{_label({**info, 'cols': screen.get('cols'), 'rows': screen.get('rows')})}】", _state_line(screen, reason, pattern)]
+    out = [f"【{_label({**info, 'cols': screen.get('cols'), 'rows': screen.get('rows')})}】", _state_line(screen, reason, pattern, command_mode)]
     title = str(screen.get("title") or "")
     if title and (force or title != seen.get("title")):
         out.append(f"窗口标题：{title}")
@@ -223,6 +253,37 @@ def _submitted_lines(text: str, keys: List[str], screen_cursor_line: str) -> Lis
         if pending.strip():
             lines.append(pending.strip())
     return lines
+
+
+def _is_shell(meta: Dict[str, Any]) -> bool:
+    return bool(meta.get("shell_family") or meta.get("prompt_regex"))
+
+
+def _command_wait(meta: Dict[str, Any], cfg: TerminalConfig, *, commands: int) -> Dict[str, Any]:
+    return {
+        "until_command": True,
+        "commands": max(1, commands),
+        "prompt": meta.get("prompt_regex") or None,
+        "command_idle_ms": cfg.command_idle_seconds * 1000,
+    }
+
+
+async def prepare_shell(info: Dict[str, Any], screen: Dict[str, Any], shell_program: str,
+                        cfg: TerminalConfig) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """For a fresh shell: install the command-done hook and learn the prompt (stored in meta)."""
+    if not shell_program or screen.get("exited") or screen.get("alt_screen"):
+        return info, screen
+    family = shell.shell_family(shell_program) if cfg.shell_integration else ""
+    try:
+        prepared = await shell.install(info["id"], family, cfg.wait_idle_ms)
+    except service.TerminalServiceError as exc:
+        logger.warning("[终端] %s 装提示符钩子失败: %s", info.get("id"), exc)
+        return info, screen
+    info = await service.request("PATCH", f"/sessions/{info['id']}/meta", json=prepared["meta"])
+    after = prepared["screen"]
+    if "reason" not in after:
+        after["reason"] = screen.get("reason", "")
+    return info, after
 
 
 # --- the tool -------------------------------------------------------------------------------------
@@ -327,6 +388,7 @@ class TerminalTool(BaseTool):
         screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=40, json={
             "idle_ms": max(cfg.wait_idle_ms, 1000), "timeout_ms": 20000, "history": SCROLLED_CAP})
         _last_seen.pop(info["id"], None)
+        info, screen = await prepare_shell(info, screen, place.shell_program, cfg)
         text = render(info, screen, reason=screen.get("reason", ""))
         tips = "接下来用 send 输入（text 里换行=回车）。"
         if place.kind == "ssh" and screen.get("exited"):
@@ -345,6 +407,15 @@ class TerminalTool(BaseTool):
         meta = info.get("meta") or {}
         await self._check_lines(args, cfg, session_ctx, info, meta)
 
+        command_mode = False
+        submitted = _submitted_lines(args.text, args.keys, "")
+        if not submitted and any(str(k).lower() in ("enter", "return", "cr") for k in args.keys):
+            submitted = ["(回车)"]
+        if args.wait and not args.wait_for and submitted and _is_shell(meta):
+            # 只有 shell 正停在提示符上，这次回车才是“执行一条命令”；在别的程序里（python、确认提示）就按画面等
+            before = await service.request("GET", f"/sessions/{args.id}/screen")
+            command_mode = shell.at_prompt(meta, before) or (not meta.get("prompt_regex") and not before.get("alt_screen"))
+
         items: List[Dict[str, Any]] = []
         if args.text:
             items.append({"text": args.text, "paste": args.paste})
@@ -358,12 +429,15 @@ class TerminalTool(BaseTool):
                 "timeout_ms": timeout * 1000,
                 "history": SCROLLED_CAP,
             }
+            if command_mode:
+                body["wait"].update(_command_wait(meta, cfg, commands=len(submitted)))
         if status_callback and args.wait:
-            await status_callback("running", f"终端 {args.id}：已输入，等画面停下")
+            await status_callback("running", f"终端 {args.id}：已输入，" + ("等命令结束" if command_mode else "等画面停下"))
         result = await service.request("POST", f"/sessions/{args.id}/input", json=body, timeout=timeout + 15)
         if not args.wait:
             return _ok(kwargs, f"已发送到终端 {args.id}（没有等待）。")
-        return _ok(kwargs, render(info, result, reason=result.get("reason", ""), pattern=args.wait_for))
+        return _ok(kwargs, render(info, result, reason=result.get("reason", ""), pattern=args.wait_for,
+                                  command_mode=command_mode))
 
     async def _check_lines(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any,
                            info: Dict[str, Any], meta: Dict[str, Any]) -> None:
@@ -400,13 +474,23 @@ class TerminalTool(BaseTool):
         timeout = self._timeout(args, cfg)
         if status_callback:
             await status_callback("running", f"终端 {args.id}：等待中")
-        screen = await service.request("POST", f"/sessions/{args.id}/wait", timeout=timeout + 15, json={
+        meta = info.get("meta") or {}
+        body: Dict[str, Any] = {
             "idle_ms": args.idle_ms or cfg.wait_idle_ms,
             "pattern": args.wait_for or None,
             "timeout_ms": timeout * 1000,
             "history": SCROLLED_CAP,
-        })
-        return _ok(kwargs, render(info, screen, reason=screen.get("reason", ""), pattern=args.wait_for))
+        }
+        command_mode = False
+        if not args.wait_for and _is_shell(meta) and meta.get("prompt_regex"):
+            # shell 不在提示符上 = 有命令在跑：等它结束
+            now = await service.request("GET", f"/sessions/{args.id}/screen")
+            command_mode = not now.get("alt_screen") and not shell.at_prompt(meta, now)
+            if command_mode:
+                body.update(_command_wait(meta, cfg, commands=1))
+        screen = await service.request("POST", f"/sessions/{args.id}/wait", timeout=timeout + 15, json=body)
+        return _ok(kwargs, render(info, screen, reason=screen.get("reason", ""), pattern=args.wait_for,
+                                  command_mode=command_mode))
 
     # resize / close / list -------------------------------------------------------------------------
     async def _resize(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:

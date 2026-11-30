@@ -3,7 +3,7 @@ manifest_version: 1
 extension:
   id: "terminal"
   name: "交互终端"
-  version: "1.0.0"
+  version: "1.1.0"
   type: "tool"
   description: "真实的交互终端：伪终端（Windows 用 ConPTY）加完整终端模拟，能跑 shell、要输入确认的命令和 vim、htop、Claude Code 这类全屏程序。agent 用 terminal 工具开终端、敲字按键、读屏、等输出；操作员在 WebUI 的“终端”页实时看画面，可以接管键盘。支持宿主机项目（含 WSL）和 SSH 目标。"
   author: "Ainierheokami"
@@ -14,7 +14,7 @@ extension:
     - "ssh"
 
 compatibility:
-  foxran: ">=4.9.0"
+  foxran: ">=4.11.0"
   python: ">=3.10"
 
 tool:
@@ -28,6 +28,7 @@ runtime:
       command: ["{python}", "launch.py", "--port", "{port}"]
       health: "/health"
       start: on_demand
-      # 开着的终端都在这个进程里，空闲也不停
+      # 开着的终端都在这个进程里：空闲不停，宿主重启也不停（下次启动接回来）
       idle_stop: 0
       startup_timeout: 30
+      keep_on_restart: true

@@ -46,6 +46,27 @@ pub fn cursor<T: EventListener>(term: &Term<T>) -> (usize, usize, bool) {
     (point.line.0.max(0) as usize, point.column.0, visible)
 }
 
+/// Hash of each screen row's text.
+pub fn row_hashes<T: EventListener>(term: &Term<T>) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    let grid = term.grid();
+    (0..grid.screen_lines() as i32)
+        .map(|line| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let row = &grid[Line(line)];
+            for col in 0..grid.columns() {
+                row[Column(col)].c.hash(&mut hasher);
+            }
+            hasher.finish()
+        })
+        .collect()
+}
+
+/// Text of one screen row (for reporting which rows keep moving).
+pub fn row_text<T: EventListener>(term: &Term<T>, row: usize) -> String {
+    line_text(term, row as i32)
+}
+
 /// Cheap fingerprint of what is on screen (text + cursor), to tell a redraw that changed
 /// nothing apart from real change.
 pub fn fingerprint<T: EventListener>(term: &Term<T>) -> u64 {

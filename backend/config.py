@@ -29,6 +29,8 @@ class TerminalConfig(BaseModel):
     idle_close_minutes: int = Field(120, description="多少分钟没有输入也没有输出就自动关掉，0 为不自动关")
     wait_idle_ms: int = Field(1500, description="发送后默认等画面多少毫秒不变算停下来")
     max_wait_seconds: int = Field(300, description="一次等待最长多少秒")
+    command_idle_seconds: int = Field(8, description="等 shell 命令结束时，画面多少秒不变就先回来（命令可能在等输入）")
+    shell_integration: bool = Field(True, description="开 shell 时装提示符钩子，用来准确知道命令什么时候结束、退出码是多少")
     approval: Literal["open", "each_line"] = Field(
         "open", description="open：开终端时审批一次（逐项确认模式下每条提交的输入都审批）；each_line：每次提交输入都按命令审批")
     shell_windows: List[str] = Field(default_factory=lambda: ["powershell.exe", "-NoLogo"],
@@ -45,6 +47,7 @@ RANGES = {
     "idle_close_minutes": (0, 7 * 24 * 60),
     "wait_idle_ms": (200, 60000),
     "max_wait_seconds": (5, 600),
+    "command_idle_seconds": (2, 600),
 }
 
 

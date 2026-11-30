@@ -40,6 +40,7 @@ tools_mod = sys.modules[f"{pkg.__name__}.backend.tools"]
 service_mod = sys.modules[f"{pkg.__name__}.backend.service"]
 locations_mod = sys.modules[f"{pkg.__name__}.backend.locations"]
 config_mod = sys.modules[f"{pkg.__name__}.backend.config"]
+shell_mod = sys.modules[f"{pkg.__name__}.backend.shell"]
 
 
 # --- pure logic --------------------------------------------------------------------------------
@@ -97,6 +98,28 @@ def test_ssh_place_allocates_tty(monkeypatch):
     assert place.argv[-1] == "cd ~/work && exec bash -l"
     place = locations_mod.ssh_place("box", "/srv", "htop -d 5", cfg)
     assert place.argv[-1] == "cd /srv && exec bash -lic 'htop -d 5'"
+
+
+def test_prompt_regex_survives_cd():
+    import re
+
+    bash = shell_mod.prompt_regex("root@box:~/work/foxran#")
+    assert re.search(bash, "root@box:/tmp#") and not re.search(bash, "root@box:~# ls")
+    ps = shell_mod.prompt_regex("PS C:\\Users\\me>")
+    assert re.search(ps, "PS D:\\proj>")
+    assert re.search(shell_mod.prompt_regex("$"), "$") and shell_mod.prompt_regex("") == ""
+    assert shell_mod.shell_family("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") == "powershell"
+    assert shell_mod.shell_family("bash") == "bash" and shell_mod.shell_family("cmd.exe") == ""
+
+
+def test_state_lines_tell_the_agent_what_is_going_on():
+    f = tools_mod._state_line
+    assert "退出码 3" in f({"command_exit": 3, "waited_ms": 2000}, "command_done")
+    assert "等输入" in f({"unchanged_ms": 8000}, "command_idle")
+    moving = {"moving_rows": [{"row": 17, "text": "/ 下载中 6%"}], "moving_rows_total": 1}
+    text = f(moving, "partial")
+    assert "第 18 行『/ 下载中 6%』" in text and "wait" in text
+    assert "命令还在跑" in f(moving, "timeout", command_mode=True)
 
 
 def test_config_validation():
@@ -191,6 +214,7 @@ def test_tool_end_to_end(foxterm, project):
     other = SimpleNamespace(session_id="webui:other", platform="webui")
 
     project.mode["value"] = "auto"
+    config_mod.save_config(config_mod.TerminalConfig(command_idle_seconds=2))
     opened = _run(tool, ctx, action="open", name="试验")
     assert opened.success, opened.error
     terminal_id = opened.metadata["terminal_id"]
@@ -200,6 +224,26 @@ def test_tool_end_to_end(foxterm, project):
     sent = _run(tool, ctx, action="send", id=terminal_id, text="cat hello.txt; echo $((40+2))\n")
     assert sent.success, sent.error
     assert "hi there" in sent.data and "42" in sent.data
+    assert "命令已结束（退出码 0）" in sent.data
+    hook_meta = _call("GET", f"/sessions/{terminal_id}")["meta"]
+    assert hook_meta["shell_family"] == "bash" and hook_meta["prompt_regex"]
+    assert "__fx_done" not in opened.data  # the hook line was cleared off the screen
+
+    failed = _run(tool, ctx, action="send", id=terminal_id, text="sleep 2; (exit 3)\n")
+    assert "命令已结束（退出码 3）" in failed.data
+    assert failed.data.rstrip().endswith("# █\n```")  # the prompt is back on screen
+
+    # a command waiting for input comes back without waiting for the whole timeout
+    asked = _run(tool, ctx, action="send", id=terminal_id, text="read -p '继续吗？[y/N] ' x; echo got-$x\n", timeout=20)
+    assert "等输入" in asked.data and "继续吗" in asked.data
+    answered = _run(tool, ctx, action="send", id=terminal_id, text="y\n")
+    assert "got-y" in answered.data
+
+    # sent without waiting, then wait: waits for the running command to finish
+    _run(tool, ctx, action="send", id=terminal_id, text="sleep 2; echo LATE-DONE\n", wait=False)
+    late = _run(tool, ctx, action="wait", id=terminal_id, timeout=10)
+    assert "命令已结束" in late.data and "LATE-DONE" in late.data
+
     # auto + approval "open": lines are not asked one by one
     assert not any(d.startswith("cat ") for d in project.approvals)
 
@@ -249,6 +293,13 @@ def test_tool_end_to_end(foxterm, project):
 def test_program_and_limits(foxterm, project):
     tool = tools_mod.TerminalTool()
     ctx = SimpleNamespace(session_id="webui:s2", platform="webui")
+    config_mod.save_config(config_mod.TerminalConfig(max_terminals_per_session=1))
+    # a program (not a shell) with a spinner: only that row moves, the wait comes back early
+    config_mod.save_config(config_mod.TerminalConfig(max_terminals_per_session=2))
+    spin = _run(tool, ctx, action="open", command="bash -c 'echo start; for i in $(seq 60); do printf \"\\r%s %d%%\" \"/-\\|\" $i; sleep 0.2; done'")
+    assert spin.success, spin.error
+    assert "还在动" in spin.data
+    _run(tool, ctx, action="close", id=spin.metadata["terminal_id"])
     config_mod.save_config(config_mod.TerminalConfig(max_terminals_per_session=1))
     first = _run(tool, ctx, action="open", command="python3 -q")
     assert first.success, first.error
@@ -302,3 +353,33 @@ def test_live_view_relay(foxterm, monkeypatch):
                     assert jsonlib.loads(message["text"])["cols"] == 100
                     break
     _call("DELETE", f"/sessions/{terminal_id}")
+
+
+@live
+def test_old_kept_foxterm_is_replaced_when_idle(foxterm, monkeypatch):
+    from app.extensions import services as host_services
+
+    restarted = []
+
+    async def fake_restart(extension_type, name, service):
+        restarted.append(service)
+        return foxterm
+
+    monkeypatch.setattr(host_services, "restart_service", fake_restart)
+    monkeypatch.setattr(service_mod, "_version_checked", False)
+    service_mod._client = None
+    assert asyncio.run(service_mod._check_version(foxterm)) == foxterm and not restarted, "same version: kept"
+
+    monkeypatch.setattr(service_mod, "_version_checked", False)
+    monkeypatch.setattr(service_mod, "FOXTERM_VERSION", "9.9.9")
+    service_mod._client = None
+    asyncio.run(service_mod._check_version(foxterm))
+    assert restarted == ["foxterm"], "older and nothing open: replaced"
+
+    restarted.clear()
+    info = _call("POST", "/sessions", json={"argv": ["bash", "--norc"], "meta": {}})
+    monkeypatch.setattr(service_mod, "_version_checked", False)
+    service_mod._client = None
+    asyncio.run(service_mod._check_version(foxterm))
+    assert restarted == [], "terminals open: left alone"
+    _call("DELETE", f"/sessions/{info['id']}")

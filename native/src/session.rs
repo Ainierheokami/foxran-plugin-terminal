@@ -121,15 +121,77 @@ pub struct Emu {
     pub changed_at_ms: u64,
     pub output_at_ms: u64,
     pub output_bytes: u64,
+    /// Per screen row: text hash, when it last changed, how many times it changed.
+    row_hash: Vec<u64>,
+    pub row_changed: Vec<Instant>,
+    pub row_changes: Vec<u32>,
+    /// Shell integration (OSC 133): commands the shell reported finished, and the last exit code.
+    pub commands_done: u64,
+    pub last_exit: Option<i32>,
+    pub mark_at: Instant,
+    osc: Option<Vec<u8>>,
+    prev_esc: bool,
 }
 
 impl Emu {
     fn after_change(&mut self) {
+        let rows = screen::row_hashes(&self.term);
+        let now = Instant::now();
+        if rows.len() != self.row_hash.len() {
+            self.row_hash = vec![0; rows.len()];
+            self.row_changed = vec![now; rows.len()];
+            self.row_changes = vec![0; rows.len()];
+        }
+        for (index, hash) in rows.iter().enumerate() {
+            if self.row_hash[index] != *hash {
+                self.row_hash[index] = *hash;
+                self.row_changed[index] = now;
+                self.row_changes[index] = self.row_changes[index].saturating_add(1);
+            }
+        }
         let print = screen::fingerprint(&self.term);
         if print != self.fingerprint {
             self.fingerprint = print;
-            self.changed_at = Instant::now();
+            self.changed_at = now;
             self.changed_at_ms = now_ms();
+        }
+    }
+
+    /// Watches the raw output for OSC 133 marks (``ESC ] 133 ; D ; <exit> BEL``): the shell
+    /// says a command finished. The emulator itself ignores these sequences.
+    fn scan_marks(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.osc.as_mut() {
+                Some(buf) => {
+                    let st = b == b'\\' && buf.last() == Some(&0x1b);
+                    if b == 0x07 || st {
+                        let mut content = self.osc.take().unwrap_or_default();
+                        if st {
+                            content.pop();
+                        }
+                        self.handle_osc(&content);
+                    } else if buf.len() < 128 {
+                        buf.push(b);
+                    } else {
+                        self.osc = None;
+                    }
+                }
+                None => {
+                    if self.prev_esc && b == b']' {
+                        self.osc = Some(Vec::new());
+                    }
+                }
+            }
+            self.prev_esc = b == 0x1b;
+        }
+    }
+
+    fn handle_osc(&mut self, content: &[u8]) {
+        let Ok(text) = std::str::from_utf8(content) else { return };
+        if let Some(rest) = text.strip_prefix("133;D") {
+            self.commands_done += 1;
+            self.mark_at = Instant::now();
+            self.last_exit = rest.trim_start_matches(';').split(';').next().and_then(|v| v.trim().parse().ok());
         }
     }
 }
@@ -216,6 +278,14 @@ impl Session {
             changed_at_ms: now,
             output_at_ms: 0,
             output_bytes: 0,
+            row_hash: Vec::new(),
+            row_changed: Vec::new(),
+            row_changes: Vec::new(),
+            commands_done: 0,
+            last_exit: None,
+            mark_at: Instant::now(),
+            osc: None,
+            prev_esc: false,
         };
         let session = Arc::new(Session {
             id: spec.id,
@@ -274,6 +344,7 @@ impl Session {
             let mut emu = self.emu.lock().unwrap();
             let Emu { term, parser, .. } = &mut *emu;
             parser.advance(term, bytes);
+            emu.scan_marks(bytes);
             emu.output_bytes += bytes.len() as u64;
             emu.output_at_ms = now_ms();
             emu.after_change();

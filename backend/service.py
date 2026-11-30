@@ -18,7 +18,10 @@ from app.logger import setup_logger
 logger = setup_logger(__name__)
 
 SERVICE = "foxterm"
+# 和 bin/ 里预编译的 foxterm 版本一致（native/Cargo.toml）
+FOXTERM_VERSION = "1.1.0"
 _client: Optional[httpx.AsyncClient] = None
+_version_checked = False
 
 
 class TerminalServiceError(RuntimeError):
@@ -71,7 +74,37 @@ async def base_url() -> str:
 
     ensure_token()
     try:
-        return await service_url(*extension(), SERVICE)
+        url = await service_url(*extension(), SERVICE)
+    except ServiceError as exc:
+        raise TerminalServiceError(f"终端服务起不来：{exc}") from exc
+    if not _version_checked:
+        url = await _check_version(url)
+    return url
+
+
+async def _check_version(url: str) -> str:
+    """A foxterm kept from before a plugin update may be older: replace it when no terminal is open."""
+    global _version_checked
+    from app.extensions.services import ServiceError, restart_service
+
+    try:
+        running = (await _http().get(url + "/health", timeout=5)).json().get("version")
+        if running == FOXTERM_VERSION:
+            _version_checked = True
+            return url
+        sessions = (await _http().get(url + "/sessions", headers=headers(), timeout=5)).json().get("sessions") or []
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("检查 foxterm 版本失败: %s", exc)
+        return url
+    _version_checked = True
+    live = [s for s in sessions if not s.get("exited")]
+    if live:
+        logger.warning("终端服务是旧版 foxterm %s（插件带的是 %s），还有 %d 个终端开着，先不换；都关掉后重启宿主或停用再启用插件即可换新",
+                       running, FOXTERM_VERSION, len(live))
+        return url
+    logger.info("终端服务是旧版 foxterm %s，换成 %s", running, FOXTERM_VERSION)
+    try:
+        return await restart_service(*extension(), SERVICE)
     except ServiceError as exc:
         raise TerminalServiceError(f"终端服务起不来：{exc}") from exc
 

@@ -36,6 +36,10 @@
       </AdapterFormSection>
 
       <AdapterFormSection index="03" title="Shell" description="不指定程序时开的 shell；参数用空格分开。" :icon="TerminalIcon">
+        <label class="fts-switch fts-wide">
+          <span><b>装提示符钩子</b><small>{{ desc('shell_integration') }}。bash、zsh、PowerShell 支持；关掉后靠识别提示符判断命令结束，没有退出码。</small></span>
+          <input v-model="cfg.shell_integration" type="checkbox" @change="touch" />
+        </label>
         <label class="fts-wide"><span>Windows 宿主机</span><input v-model="shellWindows" @input="touch" /><small>{{ desc('shell_windows') }}，如 pwsh -NoLogo、cmd.exe</small></label>
         <label class="fts-wide"><span>Linux / WSL / SSH</span><input v-model="shellUnix" @input="touch" /><small>{{ desc('shell_unix') }}，如 bash -l、zsh -l</small></label>
       </AdapterFormSection>
@@ -75,6 +79,7 @@ const numberFields = [
   { key: 'idle_close_minutes', label: '空闲自动关闭（分钟）' },
   { key: 'wait_idle_ms', label: '画面停下判定（毫秒）' },
   { key: 'max_wait_seconds', label: '单次最长等待（秒）' },
+  { key: 'command_idle_seconds', label: '等命令结束时多久没动先回来（秒）' },
 ]
 
 const desc = (key: string) => descriptions.value[key] || ''
@@ -161,6 +166,9 @@ defineExpose({ load, save })
 .fts-wide { grid-column: 1 / -1; }
 .fts-sections input, .fts-sections select { height: 2.25rem; width: 100%; box-sizing: border-box; border-radius: 0.5rem; border: 1px solid hsl(var(--input)); background: hsl(var(--background)); color: hsl(var(--foreground)); padding: 0 0.75rem; font-size: 0.8125rem; outline: none; }
 .fts-sections input:focus, .fts-sections select:focus { border-color: hsl(var(--ring)); box-shadow: 0 0 0 2px hsl(var(--ring) / 0.2); }
+.fts-switch { flex-direction: row !important; align-items: flex-start; justify-content: space-between; gap: 1rem !important; border: 1px solid hsl(var(--border)); border-radius: 0.75rem; padding: 0.75rem 0.875rem; cursor: pointer; }
+.fts-switch > span { display: flex; flex-direction: column; gap: 0.25rem; font-weight: 400 !important; }
+.fts-switch input { width: 1rem !important; height: 1rem !important; flex-shrink: 0; accent-color: hsl(var(--primary)); }
 .fts-foot { display: flex; justify-content: flex-end; }
 .fts-loading { display: flex; justify-content: center; padding: 3rem; }
 .fts-spin { width: 1.5rem; height: 1.5rem; animation: fts-spin 1s linear infinite; }

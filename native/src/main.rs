@@ -332,10 +332,26 @@ struct WaitBody {
     timeout_ms: u64,
     #[serde(default)]
     history: usize,
+    /// Wait for the shell command(s) just sent to finish: OSC 133 "command done" marks from the
+    /// shell's prompt hook, or (without them) the prompt reappearing on a new line.
+    #[serde(default)]
+    until_command: bool,
+    /// How many commands must finish (lines submitted at once).
+    #[serde(default = "default_commands")]
+    commands: u64,
+    /// Regex for the shell prompt line (fallback when the marks do not come through).
+    #[serde(default)]
+    prompt: Option<String>,
+    /// In command mode: give up waiting when nothing changed this long (the command may be
+    /// waiting for input).
+    #[serde(default = "default_command_idle")]
+    command_idle_ms: u64,
 }
 
 fn default_idle() -> u64 { 1500 }
 fn default_timeout() -> u64 { 30_000 }
+fn default_commands() -> u64 { 1 }
+fn default_command_idle() -> u64 { 8000 }
 
 /// Absolute line number (history counted) of the cursor, and whether the alternate screen is on.
 fn cursor_anchor(s: &Session) -> (i64, bool) {
@@ -363,28 +379,54 @@ fn searchable(s: &Session, after: Option<i64>) -> String {
     }
 }
 
-/// Waits until the screen stops changing for ``idle_ms``, the pattern shows up (more times
-/// than it did when the wait began), the program exits, or the timeout.
+/// Waits for one of: the program exits; the pattern shows up (more times than when the wait
+/// began); the shell command finishes (``until_command``); the screen settles. "Settles" means
+/// no change for ``idle_ms``, or only one or two rows still moving (a spinner, a progress bar, a
+/// clock), or, for a full-screen program that keeps redrawing, a pause after a redraw.
 struct Waiter {
     pattern: Option<regex::Regex>,
     /// Main screen: search below this line. Alternate screen (full-screen program): None, and a
     /// match means the pattern now occurs more often than ``baseline``.
     after: Option<i64>,
+    anchor: i64,
     baseline: usize,
     idle: Duration,
     started: Instant,
     deadline: Instant,
     history: usize,
+    until_command: bool,
+    commands_base: u64,
+    commands: u64,
+    prompt: Option<regex::Regex>,
+    command_idle: Duration,
+    changes_base: Vec<u32>,
+}
+
+/// Rows that changed in the last ``window`` (and since the wait began), with how often they changed.
+fn moving_rows(emu: &session::Emu, since: Instant, window: Duration, base: &[u32]) -> Vec<(usize, u32)> {
+    let now = Instant::now();
+    let from = since.max(now.checked_sub(window).unwrap_or(since));
+    emu.row_changed
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| **at > from)
+        .map(|(row, _)| (row, emu.row_changes[row].saturating_sub(base.get(row).copied().unwrap_or(0))))
+        .collect()
 }
 
 impl Waiter {
     fn new(s: &Session, body: WaitBody) -> Result<Waiter, Response> {
-        let pattern = match body.pattern.as_deref().filter(|p| !p.is_empty()) {
+        let compile = |p: &str, what: &str| -> Result<regex::Regex, Response> {
             // Multi-line: ^ and $ mean the start and end of a screen line
-            Some(p) => match regex::Regex::new(&format!("(?m){p}")) {
-                Ok(re) => Some(re),
-                Err(e) => return Err(error(StatusCode::BAD_REQUEST, format!("pattern 不是合法的正则: {e}"))),
-            },
+            regex::Regex::new(&format!("(?m){p}"))
+                .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{what} 不是合法的正则: {e}")))
+        };
+        let pattern = match body.pattern.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => Some(compile(p, "pattern")?),
+            None => None,
+        };
+        let prompt = match body.prompt.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => Some(compile(p, "prompt")?),
             None => None,
         };
         let (anchor, alt) = cursor_anchor(s);
@@ -393,20 +435,53 @@ impl Waiter {
             (Some(re), None) => re.find_iter(&searchable(s, None)).count(),
             _ => 0,
         };
+        let (commands_base, changes_base) = {
+            let emu = s.emu.lock().unwrap();
+            (emu.commands_done, emu.row_changes.clone())
+        };
         let started = Instant::now();
         Ok(Waiter {
             pattern,
             after,
+            anchor,
             baseline,
             idle: Duration::from_millis(body.idle_ms.clamp(100, 600_000)),
             started,
             deadline: started + Duration::from_millis(body.timeout_ms.clamp(100, 3_600_000)),
             history: body.history.min(10_000),
+            until_command: body.until_command,
+            commands_base,
+            commands: body.commands.max(1),
+            prompt,
+            command_idle: Duration::from_millis(body.command_idle_ms.clamp(500, 3_600_000)),
+            changes_base,
         })
+    }
+
+    /// The finished command's exit code, when the shell reported one; Some(None) = finished
+    /// (prompt is back) without a code.
+    fn command_finished(&self, s: &Session) -> Option<Option<i32>> {
+        let emu = s.emu.lock().unwrap();
+        if emu.commands_done >= self.commands_base + self.commands {
+            return Some(emu.last_exit);
+        }
+        let re = self.prompt.as_ref()?;
+        if emu.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let history = alacritty_terminal::grid::Dimensions::history_size(emu.term.grid()) as i64;
+        let row = emu.term.grid().cursor.point.line.0;
+        let quiet = emu.changed_at.elapsed() >= Duration::from_millis(250);
+        if history + row as i64 > self.anchor && quiet && re.is_match(&screen::row_text(&emu.term, row.max(0) as usize)) {
+            return Some(None);
+        }
+        None
     }
 
     async fn run(self, s: &Session) -> Value {
         let mut last_check = Instant::now() - Duration::from_secs(1);
+        let mut exit_code: Option<i32> = None;
+        let poll = Duration::from_millis(100);
         let reason = loop {
             let notified = s.notify.notified();
             tokio::pin!(notified);
@@ -423,29 +498,80 @@ impl Waiter {
                         break "match";
                     }
                 }
-            } else {
+            } else if self.until_command && !s.emu.lock().unwrap().term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+                // (a command that opened a full-screen program falls through to the screen rules below)
+                if let Some(code) = self.command_finished(s) {
+                    exit_code = code;
+                    break "command_done";
+                }
                 let changed_at = s.emu.lock().unwrap().changed_at.max(self.started);
+                if now.duration_since(changed_at) >= self.command_idle {
+                    break "command_idle";
+                }
+            } else {
+                let emu = s.emu.lock().unwrap();
+                let changed_at = emu.changed_at.max(self.started);
+                let alt = emu.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
                 if now.duration_since(changed_at) >= self.idle {
                     break "idle";
+                }
+                if now.duration_since(self.started) >= self.idle {
+                    let moving = moving_rows(&emu, self.started, self.idle, &self.changes_base);
+                    // A row that keeps changing (spinner, progress bar, clock) while the rest stays put
+                    if !moving.is_empty() && moving.len() <= 2 && moving.iter().all(|(_, n)| *n >= 2) {
+                        break "partial";
+                    }
+                    // A full-screen program redrawing on a timer: return in a pause between redraws
+                    if alt && now.duration_since(self.started) >= self.idle * 2
+                        && now.duration_since(emu.changed_at) >= Duration::from_millis(250)
+                    {
+                        break "refreshing";
+                    }
                 }
             }
             if now >= self.deadline {
                 break "timeout";
             }
-            let next = if self.pattern.is_some() {
-                now + Duration::from_millis(100)
-            } else {
-                let changed_at = s.emu.lock().unwrap().changed_at.max(self.started);
-                (changed_at + self.idle).max(now + Duration::from_millis(20))
-            };
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep_until(next.min(self.deadline).into()) => {}
+                _ = tokio::time::sleep_until((now + poll).min(self.deadline).into()) => {}
             }
         };
+        if reason == "command_done" {
+            // The mark comes just before the shell draws its prompt: wait for that redraw to land
+            let until = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < until {
+                {
+                    let emu = s.emu.lock().unwrap();
+                    if emu.changed_at > emu.mark_at && emu.changed_at.elapsed() >= Duration::from_millis(100) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
         let mut result = screen_json(s, self.history);
         result["reason"] = json!(reason);
         result["waited_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        if reason == "command_done" {
+            result["command_exit"] = json!(exit_code);
+        }
+        if matches!(reason, "partial" | "refreshing" | "timeout" | "command_idle") {
+            let emu = s.emu.lock().unwrap();
+            let window = self.idle.max(Duration::from_millis(1500));
+            let mut moving = moving_rows(&emu, self.started, window, &self.changes_base);
+            // Rows that keep changing say more than ones written once (the echoed command)
+            if moving.iter().any(|(_, n)| *n >= 2) {
+                moving.retain(|(_, n)| *n >= 2);
+            }
+            let total = moving.len();
+            moving.truncate(6);
+            result["moving_rows_total"] = json!(total);
+            result["moving_rows"] = json!(moving
+                .iter()
+                .map(|(row, n)| json!({ "row": row, "changes": n, "text": screen::row_text(&emu.term, *row) }))
+                .collect::<Vec<_>>());
+        }
         result
     }
 }
