@@ -1,0 +1,9 @@
+[project]
+name = "foxran-terminal-runtime"
+version = "1.0.0"
+description = "Launches foxterm (the prebuilt terminal service in ../bin) for the Foxran host."
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false

@@ -1,0 +1,27 @@
+"""交互终端：真实伪终端 + 完整终端模拟，agent 用 terminal 工具操作，操作员在 WebUI 实时看、接管。
+
+终端跑在 foxterm 里（Rust，``native/``，预编译在 ``bin/``），由宿主作为 ``runtime.services.foxterm``
+托管：第一次用到时启动，宿主关闭或插件停用时停掉（开着的终端随之结束）。
+"""
+
+from app.logger import setup_logger
+
+from .backend.api import router
+from .backend.service import close_client, ensure_token
+from .backend.tools import TOOLS
+
+logger = setup_logger(__name__)
+
+register_tool_classes = list(TOOLS)
+
+
+async def startup() -> None:
+    ensure_token()
+    logger.info("交互终端插件已启动")
+
+
+async def shutdown() -> None:
+    await close_client()
+
+
+__all__ = ["register_tool_classes", "router", "startup", "shutdown"]

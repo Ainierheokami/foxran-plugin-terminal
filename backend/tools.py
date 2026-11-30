@@ -1,0 +1,451 @@
+"""The ``terminal`` tool: open a real terminal, type and press keys, read the screen, wait.
+
+Results go to the agent only. The screen comes back as plain text with the cursor marked;
+when nothing changed since the last result it is not repeated, and lines that scrolled off
+the top since then are included (capped), so shell output is not lost between reads.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from typing import Any, Dict, List, Literal, Optional, Type
+
+from pydantic import BaseModel, Field
+
+from app.logger import setup_logger
+from app.tools.base import BaseTool, ToolInputSchema, ToolResult
+
+from . import service
+from .config import TerminalConfig, load_config
+from .locations import LocationError, describe_argv, project_place, ssh_place
+
+logger = setup_logger(__name__)
+
+SCROLLED_CAP = 200
+CURSOR_MARK = "█"
+
+
+class TerminalInput(ToolInputSchema):
+    action: Literal["open", "send", "read", "wait", "resize", "close", "list"] = Field(
+        ..., description="open 开终端；send 输入文字/按键（默认之后等画面停下并返回）；read 读屏；wait 等待；resize 改大小；close 关闭；list 列出本会话的终端。")
+    id: str = Field("", description="终端 ID（open 返回的，如 t3fa91c）；open/list 不用填。")
+    target: str = Field("", description="open：SSH 目标名；不填在当前会话绑定的宿主机项目里开。")
+    command: str = Field("", description="open：直接运行的程序（如 htop、claude、python3）；不填开一个 shell。程序退出终端就结束。")
+    cwd: str = Field("", description="open：工作目录。SSH 目标上是远端路径；项目里是相对路径。")
+    name: str = Field("", description="open：给终端起个名字，方便操作员认。")
+    text: str = Field("", description="send：要输入的文字，原样敲进去；换行就是按回车。")
+    keys: List[str] = Field(default_factory=list, description=(
+        "send：在 text 之后按的键，按顺序。Enter、Tab、Esc、Backspace、Up/Down/Left/Right、Home、End、PageUp、PageDown、"
+        "F1–F12、Space；组合键 C-c（Ctrl+C）、C-d、M-x（Alt+x）、S-Tab、C-Left；单个字符如 q、y、:。"))
+    paste: bool = Field(False, description="send：按粘贴方式送入多行文字（程序支持时不会逐行执行）。")
+    wait: bool = Field(True, description="send：发完是否等画面停下再返回，默认是。")
+    wait_for: str = Field("", description="send/wait：等到这段文字（正则，^ $ 按行）新出现为止，而不是等画面停下。")
+    idle_ms: Optional[int] = Field(None, description="send/wait：画面多少毫秒不变算停下，默认 1500。")
+    timeout: Optional[int] = Field(None, description="send/wait：最多等多少秒，默认 30，上限见配置。")
+    history: int = Field(0, description="read：另外返回屏幕上方多少行滚动历史（最多 2000）。")
+    cols: Optional[int] = Field(None, description="open/resize：列数。")
+    rows: Optional[int] = Field(None, description="open/resize：行数。")
+
+
+# 每个终端上次返回给模型的画面，用来省掉重复的整屏
+_last_seen: Dict[str, Dict[str, Any]] = {}
+
+
+def _fail(kwargs: Dict[str, Any], message: str) -> ToolResult:
+    return ToolResult("terminal", False, error=message, parameters=kwargs)
+
+
+def _ok(kwargs: Dict[str, Any], text: str, data: Optional[Dict[str, Any]] = None) -> ToolResult:
+    return ToolResult("terminal", True, data=text, parameters=kwargs, metadata=data or {})
+
+
+def _session_id(session_ctx: Any) -> str:
+    return str(getattr(session_ctx, "session_id", "") or "")
+
+
+def _screen_lines(screen: Dict[str, Any]) -> List[str]:
+    lines = list(screen.get("lines") or [])
+    cursor = screen.get("cursor") or {}
+    row, col = int(cursor.get("row", -1)), int(cursor.get("col", 0))
+    if cursor.get("visible") and 0 <= row < len(lines):
+        line = lines[row]
+        # 宽字符算两列：按显示宽度找光标插入点
+        width, index = 0, 0
+        while index < len(line) and width < col:
+            width += 2 if _wide(line[index]) else 1
+            index += 1
+        if width < col:
+            line += " " * (col - width)
+            index = len(line)
+        # 插在光标所在字符前面，不盖掉它（vim 里光标停在哪个字上也要看得见）
+        lines[row] = line[:index] + CURSOR_MARK + line[index:]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _wide(ch: str) -> bool:
+    import unicodedata
+
+    return unicodedata.east_asian_width(ch) in ("W", "F")
+
+
+def _label(info: Dict[str, Any]) -> str:
+    meta = info.get("meta") or {}
+    parts = [f"终端 {info.get('id')}"]
+    if meta.get("name"):
+        parts.append(str(meta["name"]))
+    parts.append(str(meta.get("place") or "?"))
+    if meta.get("shell"):
+        parts.append(str(meta["shell"]))
+    parts.append(f"{info.get('cols')}×{info.get('rows')}")
+    return "｜".join(parts)
+
+
+def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "") -> str:
+    waited = screen.get("waited_ms")
+    took = f"，用时 {waited / 1000:.1f} 秒" if waited is not None else ""
+    if screen.get("exited"):
+        code = screen.get("exit_code")
+        return f"状态：程序已退出（退出码 {code if code is not None else '未知'}）{took}。终端已结束，需要的话重新 open。"
+    if reason == "match":
+        return f"状态：运行中，出现了「{pattern}」{took}"
+    if reason == "idle":
+        return f"状态：运行中，画面 {screen.get('unchanged_ms', 0) / 1000:.1f} 秒没变{took}"
+    if reason == "timeout":
+        hint = f"还没出现「{pattern}」" if pattern else "画面还在变化（程序在跑，或有动画/进度条）"
+        return f"状态：运行中，等到上限{hint}{took}。可以再 wait，或先看下面的画面判断。"
+    return f"状态：运行中，画面已 {screen.get('unchanged_ms', 0) / 1000:.1f} 秒没变"
+
+
+def render(info: Dict[str, Any], screen: Dict[str, Any], *, reason: str = "", pattern: str = "",
+           history: int = 0, force: bool = False) -> str:
+    """Text for the model: header, state, lines that scrolled off since last time, the screen."""
+    terminal_id = str(screen.get("id") or info.get("id"))
+    lines = _screen_lines(screen)
+    body = "\n".join(lines)
+    digest = hashlib.sha1(body.encode("utf-8", "replace")).hexdigest()
+    seen = _last_seen.get(terminal_id) or {}
+    out = [f"【{_label({**info, 'cols': screen.get('cols'), 'rows': screen.get('rows')})}】", _state_line(screen, reason, pattern)]
+    title = str(screen.get("title") or "")
+    if title and (force or title != seen.get("title")):
+        out.append(f"窗口标题：{title}")
+    if screen.get("alt_screen"):
+        out.append("全屏程序界面（备用屏）：用按键操作，退出它才回到 shell。")
+
+    # 绝对行号 = 滚动历史行数 + 屏幕行号；只补上次没给过的、已经滚出屏幕的行
+    history_lines = list(screen.get("history") or [])
+    size = int(screen.get("history_size") or 0)
+    first_abs = size - len(history_lines)
+    if history:
+        if history_lines:
+            out.append(f"屏幕上方的 {len(history_lines)} 行历史：")
+            out.append("```\n" + "\n".join(history_lines) + "\n```")
+    elif not screen.get("alt_screen") and "seen_upto" in seen:
+        unseen = [line for i, line in enumerate(history_lines) if first_abs + i > seen["seen_upto"]]
+        missing = (size - 1 - seen["seen_upto"]) - len(unseen)
+        if unseen:
+            out.append(f"上次之后滚出屏幕的 {len(unseen) + max(missing, 0)} 行"
+                       + (f"（只列最后 {len(unseen)} 行，更早的用 read history 看）" if missing > 0 else "") + "：")
+            out.append("```\n" + "\n".join(unseen) + "\n```")
+
+    if not force and seen.get("digest") == digest:
+        out.append("屏幕和上次返回的一样，没有变化。")
+    else:
+        cursor = screen.get("cursor") or {}
+        where = f"光标 {CURSOR_MARK} 在第 {int(cursor.get('row', 0)) + 1} 行" if cursor.get("visible") else "光标隐藏"
+        out.append(f"屏幕（{where}）：")
+        out.append("```\n" + (body or "（空白）") + "\n```")
+    raw = list(screen.get("lines") or [])
+    last_text = max((i for i, line in enumerate(raw) if line.strip()), default=-1)
+    state = {"digest": digest, "title": title}
+    if screen.get("alt_screen"):
+        state["seen_upto"] = seen.get("seen_upto", size - 1)
+    else:
+        state["seen_upto"] = size + last_text
+    _last_seen[terminal_id] = state
+    return "\n".join(out)
+
+
+async def _owned(session_ctx: Any, terminal_id: str) -> Dict[str, Any]:
+    if not terminal_id:
+        raise LocationError("要填终端 id（open 时返回的；不记得就用 list 看）")
+    info = await service.request("GET", f"/sessions/{terminal_id}")
+    owner = str((info.get("meta") or {}).get("session_id") or "")
+    if owner != _session_id(session_ctx):
+        raise LocationError(f"终端 {terminal_id} 不是这个会话的，不能操作")
+    return info
+
+
+def _held(info: Dict[str, Any]) -> str:
+    held_by = (info.get("meta") or {}).get("held_by")
+    return f"操作员（{held_by}）正在接管终端 {info.get('id')}，现在不能输入。可以 read 看画面；等对方放开，或跟用户说明。" if held_by else ""
+
+
+# --- approval ------------------------------------------------------------------------------------
+
+def _mode(session_ctx: Any, place_kind: str, info_meta: Dict[str, Any]) -> str:
+    if place_kind == "ssh":
+        from app.projects.ssh_targets import get_target
+
+        try:
+            return get_target(str(info_meta.get("target") or "")).approval
+        except Exception:
+            return "ask"
+    from app.projects.workspace import resolve_workspace
+
+    return resolve_workspace(_session_id(session_ctx)).approval
+
+
+async def _approve(session_ctx: Any, kind: str, target_name: str, detail: str, *, rule: str = "",
+                   cwd: str = "") -> Optional[str]:
+    """None when approved, else the refusal text for the model."""
+    from app.projects.approval import denial_message, require_approval
+
+    if kind == "ssh":
+        from app.projects.ssh_targets import get_target, require_target_approval
+
+        outcome = await require_target_approval(session_ctx, get_target(target_name), "command", detail, cwd=cwd, rule=rule)
+    else:
+        from app.projects.workspace import workspace_for
+
+        outcome = await require_approval(workspace_for(session_ctx), "command", detail, rule=rule)
+    return None if outcome.approved else denial_message(outcome)
+
+
+def _submitted_lines(text: str, keys: List[str], screen_cursor_line: str) -> List[str]:
+    """Lines that this send hands to the program with Enter."""
+    parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [line for line in parts[:-1] if line.strip()]
+    if any(str(key).strip().lower() in ("enter", "return", "cr") for key in keys):
+        pending = parts[-1] or screen_cursor_line
+        if pending.strip():
+            lines.append(pending.strip())
+    return lines
+
+
+# --- the tool -------------------------------------------------------------------------------------
+
+class TerminalTool(BaseTool):
+    name: str = "terminal"
+    description: str = (
+        "真实的交互终端（伪终端 + 完整终端模拟），能跑 shell、需要输入确认的命令和全屏程序（vim、htop、less、Claude Code 的界面等）。"
+        "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端，返回 id；send 敲文字和按键，默认等画面停下后返回屏幕；"
+        "wait_for 可以等某段文字出现；read 读屏（history 看滚动历史）；用完 close。"
+        "一次性的命令仍用 run_command（更省）；要交互、要看界面、要持续操作一个程序时才用终端。"
+        "操作员能在 WebUI 的“终端”页实时看到并接管。"
+    )
+    usage: str = "需要和命令行程序交互（回答提示、操作全屏界面、保持 ssh 会话、跑 REPL）时使用。"
+    tool_type = "perceptual"
+    output_kind = "data"
+    result_visibility = "agent_only"
+    continuation_policy = "continue_agent"
+    manual_tags: List[str] = ["终端", "terminal", "tty", "pty", "shell", "交互", "ssh", "vim", "htop", "tui", "命令行", "repl"]
+    args_schema: Type[BaseModel] = TerminalInput
+
+    async def execute(self, session_ctx: Any = None, status_callback=None, **kwargs: Any) -> ToolResult:
+        try:
+            args = TerminalInput(**kwargs)
+        except Exception as exc:
+            return _fail(kwargs, f"参数不对：{exc}")
+        if not _session_id(session_ctx):
+            return _fail(kwargs, "缺少会话上下文")
+        cfg = load_config()
+        try:
+            handler = getattr(self, f"_{args.action}")
+            return await handler(args, cfg, session_ctx, kwargs, status_callback)
+        except (LocationError, ValueError) as exc:
+            return _fail(kwargs, str(exc))
+        except service.TerminalServiceError as exc:
+            if exc.status == 404:
+                return _fail(kwargs, f"{exc}。用 list 看还开着哪些终端。")
+            return _fail(kwargs, str(exc))
+        except Exception as exc:
+            logger.exception("terminal %s 失败", args.action)
+            return _fail(kwargs, f"终端操作失败：{exc}")
+
+    # open ------------------------------------------------------------------------------------------
+    async def _open(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        session_id = _session_id(session_ctx)
+        if args.target:
+            from app.projects.ssh_targets import check_access
+
+            if (error := check_access(session_ctx)) is not None:
+                return _fail(kwargs, error)
+            place = ssh_place(args.target, args.cwd, args.command, cfg)
+        else:
+            from app.projects.workspace import WorkspaceError, workspace_for
+
+            try:
+                workspace = workspace_for(session_ctx)
+            except WorkspaceError as exc:
+                return _fail(kwargs, str(exc))
+            if not workspace.is_project:
+                return _fail(kwargs, "这个会话没有绑定宿主机项目：用 target 指定 SSH 目标，或先绑定项目。")
+            place = project_place(workspace, args.cwd, args.command, cfg)
+
+        if status_callback and not service.is_running():
+            await status_callback("running", "正在启动终端服务（第一次要准备运行环境，可能要一两分钟）")
+        listing = await service.request("GET", "/sessions")
+        mine = [s for s in listing.get("sessions") or []
+                if (s.get("meta") or {}).get("session_id") == session_id and not s.get("exited")]
+        if len(mine) >= cfg.max_terminals_per_session:
+            ids = "、".join(s["id"] for s in mine)
+            return _fail(kwargs, f"这个会话已经开了 {len(mine)} 个终端（{ids}），先 close 不用的。")
+
+        what = args.command or "shell"
+        detail = f"打开交互终端（{what}）：{describe_argv(place.argv)}"
+        refusal = await _approve(session_ctx, place.kind, args.target, detail, rule="terminal:open", cwd=place.display_cwd)
+        if refusal:
+            return _fail(kwargs, refusal)
+
+        meta = {
+            "session_id": session_id,
+            "opened_by": "agent",
+            "name": args.name.strip()[:40],
+            "place": place.label,
+            "kind": place.kind,
+            "target": args.target,
+            "shell": place.shell_kind if not args.command else args.command.split()[0],
+            "command": args.command,
+            "cwd": place.display_cwd,
+        }
+        if status_callback:
+            await status_callback("running", f"正在{place.label}打开终端")
+        info = await service.request("POST", "/sessions", json={
+            "argv": place.argv,
+            "cwd": place.cwd,
+            "env": place.env,
+            "cols": args.cols or cfg.cols,
+            "rows": args.rows or cfg.rows,
+            "scrollback": cfg.scrollback,
+            "idle_close_secs": cfg.idle_close_minutes * 60,
+            "meta": meta,
+        })
+        logger.info("[终端] 会话 %s 打开 %s：%s", session_id, info.get("id"), describe_argv(place.argv))
+        screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=40, json={
+            "idle_ms": max(cfg.wait_idle_ms, 1000), "timeout_ms": 20000, "history": SCROLLED_CAP})
+        _last_seen.pop(info["id"], None)
+        text = render(info, screen, reason=screen.get("reason", ""))
+        tips = "接下来用 send 输入（text 里换行=回车）。"
+        if place.kind == "ssh" and screen.get("exited"):
+            tips = "ssh 很快就退出了：看上面的报错（连接失败、密钥被拒、目录不存在等）。"
+        return _ok(kwargs, f"{text}\n{tips}", {"terminal_id": info["id"]})
+
+    # send ------------------------------------------------------------------------------------------
+    async def _send(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        info = await _owned(session_ctx, args.id)
+        if held := _held(info):
+            return _fail(kwargs, held)
+        if info.get("exited"):
+            return _fail(kwargs, f"终端 {args.id} 里的程序已经退出，不能再输入；需要的话重新 open。")
+        if not args.text and not args.keys:
+            return _fail(kwargs, "send 要有 text 或 keys")
+        meta = info.get("meta") or {}
+        await self._check_lines(args, cfg, session_ctx, info, meta)
+
+        items: List[Dict[str, Any]] = []
+        if args.text:
+            items.append({"text": args.text, "paste": args.paste})
+        items.extend({"key": str(key)} for key in args.keys)
+        body: Dict[str, Any] = {"items": items}
+        timeout = self._timeout(args, cfg)
+        if args.wait:
+            body["wait"] = {
+                "idle_ms": args.idle_ms or cfg.wait_idle_ms,
+                "pattern": args.wait_for or None,
+                "timeout_ms": timeout * 1000,
+                "history": SCROLLED_CAP,
+            }
+        if status_callback and args.wait:
+            await status_callback("running", f"终端 {args.id}：已输入，等画面停下")
+        result = await service.request("POST", f"/sessions/{args.id}/input", json=body, timeout=timeout + 15)
+        if not args.wait:
+            return _ok(kwargs, f"已发送到终端 {args.id}（没有等待）。")
+        return _ok(kwargs, render(info, result, reason=result.get("reason", ""), pattern=args.wait_for))
+
+    async def _check_lines(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any,
+                           info: Dict[str, Any], meta: Dict[str, Any]) -> None:
+        kind = str(meta.get("kind") or "project")
+        mode = _mode(session_ctx, kind, meta)
+        if mode == "full" or (cfg.approval == "open" and mode != "ask"):
+            return
+        cursor_line = ""
+        if any(str(k).lower() in ("enter", "return", "cr") for k in args.keys) and not args.text.strip():
+            screen = await service.request("GET", f"/sessions/{args.id}/screen")
+            row = int((screen.get("cursor") or {}).get("row", -1))
+            lines = screen.get("lines") or []
+            cursor_line = lines[row] if 0 <= row < len(lines) else ""
+        for line in _submitted_lines(args.text, args.keys, cursor_line):
+            refusal = await _approve(session_ctx, kind, str(meta.get("target") or ""), line, cwd=str(meta.get("cwd") or ""))
+            if refusal:
+                raise LocationError(f"没有发送。{refusal}")
+
+    def _timeout(self, args: TerminalInput, cfg: TerminalConfig) -> int:
+        return max(1, min(int(args.timeout or 30), cfg.max_wait_seconds))
+
+    # read / wait -----------------------------------------------------------------------------------
+    async def _read(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        info = await _owned(session_ctx, args.id)
+        history = max(0, min(int(args.history or 0), 2000))
+        screen = await service.request("GET", f"/sessions/{args.id}/screen", params={"history": history or SCROLLED_CAP})
+        if not history:
+            # read 总是给出完整画面：模型主动来看，就是要看
+            return _ok(kwargs, render(info, screen, force=True))
+        return _ok(kwargs, render(info, screen, history=history, force=True))
+
+    async def _wait(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        info = await _owned(session_ctx, args.id)
+        timeout = self._timeout(args, cfg)
+        if status_callback:
+            await status_callback("running", f"终端 {args.id}：等待中")
+        screen = await service.request("POST", f"/sessions/{args.id}/wait", timeout=timeout + 15, json={
+            "idle_ms": args.idle_ms or cfg.wait_idle_ms,
+            "pattern": args.wait_for or None,
+            "timeout_ms": timeout * 1000,
+            "history": SCROLLED_CAP,
+        })
+        return _ok(kwargs, render(info, screen, reason=screen.get("reason", ""), pattern=args.wait_for))
+
+    # resize / close / list -------------------------------------------------------------------------
+    async def _resize(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        info = await _owned(session_ctx, args.id)
+        if held := _held(info):
+            return _fail(kwargs, held)
+        if not args.cols or not args.rows:
+            return _fail(kwargs, "resize 要给 cols 和 rows")
+        await service.request("POST", f"/sessions/{args.id}/resize", json={"cols": args.cols, "rows": args.rows})
+        screen = await service.request("POST", f"/sessions/{args.id}/wait", json={"idle_ms": 500, "timeout_ms": 5000})
+        return _ok(kwargs, render(info, screen, reason=screen.get("reason", ""), force=True))
+
+    async def _close(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        info = await _owned(session_ctx, args.id)
+        if held := _held(info):
+            return _fail(kwargs, held)
+        await service.request("DELETE", f"/sessions/{args.id}")
+        _last_seen.pop(args.id, None)
+        return _ok(kwargs, f"终端 {args.id} 已关闭。")
+
+    async def _list(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        if not service.is_running():
+            return _ok(kwargs, "这个会话没有开着的终端。")
+        listing = await service.request("GET", "/sessions")
+        session_id = _session_id(session_ctx)
+        mine = [s for s in listing.get("sessions") or [] if (s.get("meta") or {}).get("session_id") == session_id]
+        if not mine:
+            return _ok(kwargs, "这个会话没有开着的终端。")
+        now = time.time() * 1000
+        lines = ["本会话的终端："]
+        for item in mine:
+            meta = item.get("meta") or {}
+            state = f"已退出（{item.get('exit_code')}）" if item.get("exited") else "运行中"
+            if meta.get("held_by"):
+                state += f"，操作员 {meta['held_by']} 接管中"
+            idle = (now - float(item.get("last_change_at") or now)) / 1000
+            lines.append(f"- {item['id']}｜{meta.get('name') or meta.get('command') or meta.get('shell') or ''}｜"
+                         f"{meta.get('place')}｜{state}｜画面 {idle:.0f} 秒没变")
+        return _ok(kwargs, "\n".join(lines))
+
+
+TOOLS = [TerminalTool]

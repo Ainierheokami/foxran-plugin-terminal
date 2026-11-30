@@ -1,0 +1,304 @@
+"""Run from the host repo: ``.venv/bin/python -m pytest <plugin>/tests``.
+
+The live tests start the prebuilt ``bin/foxterm-linux-x64`` (skipped elsewhere) and drive a
+real bash through the ``terminal`` tool, with the project workspace and approvals faked.
+"""
+
+import asyncio
+import importlib.util
+import os
+import platform
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+BINARY = PLUGIN_ROOT / "bin" / "foxterm-linux-x64"
+
+
+def _load_package():
+    name = "terminal_plugin_under_test"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(
+        name, PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(PLUGIN_ROOT)]
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pkg = _load_package()
+tools_mod = sys.modules[f"{pkg.__name__}.backend.tools"]
+service_mod = sys.modules[f"{pkg.__name__}.backend.service"]
+locations_mod = sys.modules[f"{pkg.__name__}.backend.locations"]
+config_mod = sys.modules[f"{pkg.__name__}.backend.config"]
+
+
+# --- pure logic --------------------------------------------------------------------------------
+
+def test_submitted_lines():
+    f = tools_mod._submitted_lines
+    assert f("ls -la\n", [], "") == ["ls -la"]
+    assert f("a\nb\npartial", [], "") == ["a", "b"]
+    assert f("git push", ["Enter"], "") == ["git push"]
+    assert f("", ["Enter"], "$ rm -rf build") == ["$ rm -rf build"]
+    assert f("", ["Up", "C-c"], "$ x") == []
+
+
+def test_render_marks_cursor_and_skips_repeats():
+    tools_mod._last_seen.clear()
+    info = {"id": "t1", "cols": 80, "rows": 4, "meta": {"place": "项目「x」", "shell": "bash"}}
+    screen = {"id": "t1", "cols": 80, "rows": 4, "lines": ["$ echo 你好", "你好", "$", ""],
+              "cursor": {"row": 2, "col": 2, "visible": True}, "history_size": 0, "unchanged_ms": 1500,
+              "waited_ms": 1600}
+    first = tools_mod.render(info, screen, reason="idle")
+    assert "$ █" in first and "画面 1.5 秒没变" in first and "```" in first
+    again = tools_mod.render(info, screen, reason="idle")
+    assert "没有变化" in again and "$ █" not in again
+    # wide characters count two columns when placing the cursor
+    wide = dict(screen, lines=["你好x"], cursor={"row": 0, "col": 4, "visible": True})
+    assert "你好█x" in tools_mod.render(info, wide, force=True)
+
+
+def test_render_includes_only_unseen_scrolled_lines():
+    tools_mod._last_seen.clear()
+    info = {"id": "t2", "meta": {"place": "本机"}}
+    base = {"id": "t2", "cols": 80, "rows": 3, "cursor": {"row": 2, "col": 2, "visible": True}}
+    # 上次：历史 10 行，屏幕 a b $ —— 绝对行 10..12 都看过了
+    tools_mod.render(info, dict(base, lines=["a", "b", "$"], history=[], history_size=10))
+    # 这次又输出了 5 行：a b $ 和 c d 滚出屏幕，只有 c d 是没看过的
+    history = [f"h{i}" for i in range(10)] + ["a", "b", "$ seq", "c", "d"]
+    text = tools_mod.render(info, dict(base, lines=["e", "f", "$"], history=history, history_size=15))
+    assert "滚出屏幕的 2 行" in text and "```\nc\nd\n```" in text
+    # 输出太多、历史只取回了一部分：写明还有更早的
+    tools_mod._last_seen["t2"] = {"seen_upto": 14, "digest": "", "title": ""}
+    many = [f"x{i}" for i in range(200)]
+    text = tools_mod.render(info, dict(base, lines=["y", "z", "$"], history=many, history_size=15 + 500))
+    assert "滚出屏幕的 500 行" in text and "只列最后 200 行" in text
+
+
+def test_ssh_place_allocates_tty(monkeypatch):
+    from app.projects import ssh_targets
+
+    target = ssh_targets.SshTarget(name="box", host="example.org", user="me", cwd="~/work")
+    monkeypatch.setattr(ssh_targets, "get_target", lambda name, config=None: target)
+    monkeypatch.setattr(ssh_targets, "ssh_binary", lambda: "/usr/bin/ssh")
+    cfg = config_mod.TerminalConfig()
+    place = locations_mod.ssh_place("box", "", "", cfg)
+    assert place.argv[:2] == ["/usr/bin/ssh", "-tt"] and "BatchMode=yes" in place.argv
+    assert place.argv[-1] == "cd ~/work && exec bash -l"
+    place = locations_mod.ssh_place("box", "/srv", "htop -d 5", cfg)
+    assert place.argv[-1] == "cd /srv && exec bash -lic 'htop -d 5'"
+
+
+def test_config_validation():
+    with pytest.raises(ValueError):
+        config_mod.validate({"cols": 5})
+    with pytest.raises(ValueError):
+        config_mod.validate({"nope": 1})
+    assert config_mod.validate({"approval": "each_line"}).approval == "each_line"
+
+
+# --- live --------------------------------------------------------------------------------------
+
+live = pytest.mark.skipif(not (BINARY.exists() and sys.platform.startswith("linux") and platform.machine() in ("x86_64", "AMD64")),
+                          reason="needs bin/foxterm-linux-x64 on linux x64")
+
+
+@pytest.fixture
+def foxterm(monkeypatch, tmp_path):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    token = "test-token"
+    env = dict(os.environ, FOXTERM_TOKEN=token)
+    proc = subprocess.Popen([str(BINARY), "--port", str(port), "--max-sessions", "3"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        try:
+            if httpx.get(url + "/health", timeout=0.5).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.1)
+
+    async def base_url():
+        return url
+
+    monkeypatch.setattr(service_mod, "base_url", base_url)
+    monkeypatch.setattr(service_mod, "ensure_token", lambda: token)
+    monkeypatch.setattr(service_mod, "is_running", lambda: True)
+    service_mod._client = None
+    monkeypatch.setattr(config_mod, "_config_path", lambda: tmp_path / "terminal.yaml")
+    yield url
+    proc.terminate()
+    proc.wait(5)
+
+
+@pytest.fixture
+def project(monkeypatch, tmp_path):
+    from app.projects import workspace as workspace_mod
+    from app.projects.store import Project
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "hello.txt").write_text("hi there\n")
+    approvals = []
+    mode = {"value": "full"}
+
+    def fake_workspace(session_ctx):
+        project = Project(project_id="p1", name="demo", root_path=str(root), mode="host", approval=mode["value"])
+        return workspace_mod.Workspace(session_id=str(session_ctx.session_id), root=root.resolve(),
+                                       session_dir=tmp_path / "session", project=project, approval=mode["value"])
+
+    monkeypatch.setattr(workspace_mod, "workspace_for", fake_workspace)
+    monkeypatch.setattr(workspace_mod, "resolve_workspace",
+                        lambda sid: fake_workspace(SimpleNamespace(session_id=sid)))
+
+    from app.projects import approval as approval_mod
+
+    async def fake_require(workspace, kind, detail, **kw):
+        approvals.append(detail)
+        allowed = not detail.startswith("rm ")
+        return approval_mod.ApprovalOutcome(allowed, "" if allowed else "不许删")
+
+    monkeypatch.setattr(approval_mod, "require_approval", fake_require)
+    return SimpleNamespace(root=root, approvals=approvals, mode=mode)
+
+
+def _run(tool, ctx, **kwargs):
+    service_mod._client = None  # each asyncio.run has its own loop
+    return asyncio.run(tool.execute(session_ctx=ctx, **kwargs))
+
+
+def _call(*args, **kwargs):
+    service_mod._client = None
+    return asyncio.run(service_mod.request(*args, **kwargs))
+
+
+@live
+def test_tool_end_to_end(foxterm, project):
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="webui:s1", platform="webui")
+    other = SimpleNamespace(session_id="webui:other", platform="webui")
+
+    project.mode["value"] = "auto"
+    opened = _run(tool, ctx, action="open", name="试验")
+    assert opened.success, opened.error
+    terminal_id = opened.metadata["terminal_id"]
+    assert any(d.startswith("打开交互终端") for d in project.approvals)
+    assert "项目「demo」" in opened.data
+
+    sent = _run(tool, ctx, action="send", id=terminal_id, text="cat hello.txt; echo $((40+2))\n")
+    assert sent.success, sent.error
+    assert "hi there" in sent.data and "42" in sent.data
+    # auto + approval "open": lines are not asked one by one
+    assert not any(d.startswith("cat ") for d in project.approvals)
+
+    waited = _run(tool, ctx, action="send", id=terminal_id, text="sleep 1; echo FIN-$((1+1))\n", wait_for="^FIN-2$", timeout=10)
+    assert waited.success and "出现了「^FIN-2$」" in waited.data
+
+    # full-screen program: alternate screen, keys, back to the shell
+    shown = _run(tool, ctx, action="send", id=terminal_id, text="seq 1 500 | less\n")
+    assert "备用屏" in shown.data
+    paged = _run(tool, ctx, action="send", id=terminal_id, keys=["PageDown"])
+    assert paged.success and "```" in paged.data
+    back = _run(tool, ctx, action="send", id=terminal_id, keys=["q"])
+    assert "备用屏" not in back.data
+
+    # output longer than the screen: the scrolled-off lines come back too
+    long = _run(tool, ctx, action="send", id=terminal_id, text="seq 1 60\n")
+    assert "滚出屏幕" in long.data and "\n1\n" in long.data
+
+    # another session cannot touch it
+    denied = _run(tool, other, action="send", id=terminal_id, text="ls\n")
+    assert not denied.success and "不是这个会话" in denied.error
+
+    # ask mode: each submitted line goes through approval; refusal stops the send
+    project.mode["value"] = "ask"
+    refused = _run(tool, ctx, action="send", id=terminal_id, text="rm -rf x\n")
+    assert not refused.success and "不许删" in refused.error
+    assert "rm -rf x" in project.approvals
+
+    listed = _run(tool, ctx, action="list")
+    assert terminal_id in listed.data and "试验" in listed.data
+
+    # operator takeover blocks input but not reading
+    _call("PATCH", f"/sessions/{terminal_id}/meta", json={"held_by": "WebUI"})
+    blocked = _run(tool, ctx, action="send", id=terminal_id, text="ls\n")
+    assert not blocked.success and "接管" in blocked.error
+    assert _run(tool, ctx, action="read", id=terminal_id).success
+    _call("PATCH", f"/sessions/{terminal_id}/meta", json={"held_by": None})
+
+    project.mode["value"] = "full"
+    ended = _run(tool, ctx, action="send", id=terminal_id, text="exit 7\n")
+    assert "退出码 7" in ended.data
+    closed = _run(tool, ctx, action="close", id=terminal_id)
+    assert closed.success
+
+
+@live
+def test_program_and_limits(foxterm, project):
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="webui:s2", platform="webui")
+    config_mod.save_config(config_mod.TerminalConfig(max_terminals_per_session=1))
+    first = _run(tool, ctx, action="open", command="python3 -q")
+    assert first.success, first.error
+    assert ">>>" in first.data
+    second = _run(tool, ctx, action="open")
+    assert not second.success and "先 close" in second.error
+    answer = _run(tool, ctx, action="send", id=first.metadata["terminal_id"], text="print(6*7)\n")
+    assert "42" in answer.data
+    gone = _run(tool, ctx, action="send", id=first.metadata["terminal_id"], keys=["C-d"])
+    assert "程序已退出" in gone.data
+
+
+@live
+def test_live_view_relay(foxterm, monkeypatch):
+    import base64
+    import json as jsonlib
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.api.endpoints.auth import issue_ws_token
+
+    api_mod = sys.modules[f"{pkg.__name__}.backend.api"]
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    info = _call("POST", "/sessions", json={"argv": ["bash", "--norc", "-i"], "cols": 80, "rows": 24,
+                                            "env": {"PS1": "$ "}, "meta": {"session_id": ""}})
+    terminal_id = info["id"]
+    token, _ = issue_ws_token()
+    proto = "foxran.wst." + base64.urlsafe_b64encode(token.encode()).decode().rstrip("=")
+    path = f"{api_mod.PREFIX}/sessions/{terminal_id}/ws"
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(path) as ws:
+                ws.receive_text()
+        with client.websocket_connect(path, subprotocols=[proto]) as ws:
+            hello = jsonlib.loads(ws.receive_text())
+            assert hello["type"] == "init" and hello["cols"] == 80
+            ws.receive_bytes()  # snapshot
+            ws.send_text(jsonlib.dumps({"type": "input", "data": "echo relay-$((2*3))\r"}))
+            seen = b""
+            deadline = time.time() + 5
+            while b"relay-6" not in seen and time.time() < deadline:
+                seen += ws.receive_bytes()
+            assert b"relay-6" in seen
+            ws.send_text(jsonlib.dumps({"type": "resize", "cols": 100, "rows": 30}))
+            while True:
+                message = ws.receive()
+                if message.get("text") and jsonlib.loads(message["text"]).get("type") == "reset":
+                    assert jsonlib.loads(message["text"])["cols"] == 100
+                    break
+    _call("DELETE", f"/sessions/{terminal_id}")

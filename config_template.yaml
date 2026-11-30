@@ -1,0 +1,21 @@
+# 交互终端插件配置。设置页里有可视化表单。
+
+# 新开终端的大小（列 × 行）
+cols: 120
+rows: 36
+# 每个终端保留多少行滚动历史
+scrollback: 5000
+# 每个会话最多同时开几个终端
+max_terminals_per_session: 4
+# 终端多少分钟没有输入也没有输出就自动关掉（0 = 不自动关）
+idle_close_minutes: 120
+# 发送后默认等画面多少毫秒不变算“停下来了”
+wait_idle_ms: 1500
+# 一次等待最长多少秒（单次工具调用的上限）
+max_wait_seconds: 300
+# 审批：open = 开终端时问一次（逐项确认模式下每条提交的输入都问）；each_line = 每次提交输入都按命令审批
+approval: open
+# 本机终端用的 shell。Windows 宿主机项目
+shell_windows: ["powershell.exe", "-NoLogo"]
+# Linux / WSL 宿主机项目和 SSH 目标
+shell_unix: ["bash", "-l"]

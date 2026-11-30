@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+native/target/
+web/node_modules/
+runtime/.venv/

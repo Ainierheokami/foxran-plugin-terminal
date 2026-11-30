@@ -1,0 +1,23 @@
+[package]
+name = "foxterm"
+version = "1.0.0"
+edition = "2021"
+description = "Foxran terminal service: real PTYs (ConPTY on Windows) with a full terminal emulator, driven over local HTTP/WebSocket."
+license = "MIT"
+
+[dependencies]
+alacritty_terminal = "0.25"
+portable-pty = "0.9"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+getrandom = "0.2"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
