@@ -31,7 +31,10 @@ class TerminalInput(ToolInputSchema):
         ..., description="open 开终端；send 输入文字/按键（默认之后等画面停下并返回）；read 读屏；wait 等待；resize 改大小；close 关闭；list 列出本会话的终端。")
     id: str = Field("", description="终端 ID（open 返回的，如 t3fa91c）；open/list 不用填。")
     target: str = Field("", description="open：SSH 目标名；不填在当前会话绑定的宿主机项目里开。")
-    command: str = Field("", description="open：直接运行的程序（如 htop、claude、python3）；不填开一个 shell。程序退出终端就结束。")
+    command: str = Field("", description="open：直接运行的程序（如 htop、python3）；不填开一个 shell。程序退出终端就结束。")
+    coding: str = Field("", description=(
+        "open：用 coding_agent 开过的编程对话名。在它原来的位置以交互模式接着这段对话（Claude Code / Codex / agy 自己的界面），"
+        "用来回答中途的权限确认、选项菜单，或让操作员一起看；期间这段对话不能再用 coding_agent 发后台轮次，关掉终端就放开。"))
     cwd: str = Field("", description="open：工作目录。SSH 目标上是远端路径；项目里是相对路径。")
     name: str = Field("", description="open：给终端起个名字，方便操作员认。")
     text: str = Field("", description="send：要输入的文字，原样敲进去；换行就是按回车。")
@@ -205,6 +208,10 @@ async def _owned(session_ctx: Any, terminal_id: str) -> Dict[str, Any]:
     owner = str((info.get("meta") or {}).get("session_id") or "")
     if owner != _session_id(session_ctx):
         raise LocationError(f"终端 {terminal_id} 不是这个会话的，不能操作")
+    if info.get("exited"):
+        from . import coding
+
+        coding.release_for(info)
     return info
 
 
@@ -292,7 +299,8 @@ class TerminalTool(BaseTool):
     name: str = "terminal"
     description: str = (
         "真实的交互终端（伪终端 + 完整终端模拟），能跑 shell、需要输入确认的命令和全屏程序（vim、htop、less、Claude Code 的界面等）。"
-        "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端，返回 id；send 敲文字和按键，默认等画面停下后返回屏幕；"
+        "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端，返回 id；open coding=<对话名> 把 coding_agent 的编程对话切到终端里交互地接着做；"
+        "send 敲文字和按键，默认等画面停下后返回屏幕；"
         "wait_for 可以等某段文字出现；read 读屏（history 看滚动历史）；用完 close。"
         "一次性的命令仍用 run_command（更省）；要交互、要看界面、要持续操作一个程序时才用终端。"
         "操作员能在 WebUI 的“终端”页实时看到并接管。"
@@ -329,6 +337,8 @@ class TerminalTool(BaseTool):
     # open ------------------------------------------------------------------------------------------
     async def _open(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
         session_id = _session_id(session_ctx)
+        if args.coding:
+            return await self._open_coding(args, cfg, session_ctx, kwargs, status_callback)
         if args.target:
             from app.projects.ssh_targets import check_access
 
@@ -393,6 +403,55 @@ class TerminalTool(BaseTool):
         tips = "接下来用 send 输入（text 里换行=回车）。"
         if place.kind == "ssh" and screen.get("exited"):
             tips = "ssh 很快就退出了：看上面的报错（连接失败、密钥被拒、目录不存在等）。"
+        return _ok(kwargs, f"{text}\n{tips}", {"terminal_id": info["id"]})
+
+    async def _open_coding(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
+        from . import coding
+
+        session_id = _session_id(session_ctx)
+        place, conversation = coding.coding_place(session_id, args.coding.strip(), cfg)
+        if place.kind == "ssh":
+            from app.projects.ssh_targets import check_access
+
+            if (error := check_access(session_ctx)) is not None:
+                return _fail(kwargs, error)
+        else:
+            from app.projects.workspace import WorkspaceError, workspace_for
+
+            try:
+                workspace_for(session_ctx)
+            except WorkspaceError as exc:
+                return _fail(kwargs, str(exc))
+        detail = f"在终端里交互地接着编程对话「{args.coding}」：{describe_argv(place.argv)}"
+        refusal = await _approve(session_ctx, "ssh" if place.kind == "ssh" else "project", str(conversation.get("target") or ""),
+                                 detail, rule="terminal:coding", cwd=place.display_cwd)
+        if refusal:
+            return _fail(kwargs, refusal)
+        meta = {
+            "session_id": session_id, "opened_by": "agent", "name": args.name.strip()[:40] or args.coding,
+            "place": place.label, "kind": place.kind, "target": str(conversation.get("target") or ""),
+            "shell": place.shell_kind, "command": describe_argv(place.argv), "cwd": place.display_cwd,
+            "coding": {"session_id": session_id, "name": args.coding},
+        }
+        if status_callback:
+            await status_callback("running", f"正在终端里接着编程对话「{args.coding}」")
+        info = await service.request("POST", "/sessions", json={
+            "argv": place.argv, "cwd": place.cwd, "env": place.env,
+            "cols": args.cols or cfg.cols, "rows": args.rows or cfg.rows,
+            "scrollback": cfg.scrollback, "idle_close_secs": cfg.idle_close_minutes * 60, "meta": meta,
+        })
+        coding.hold(session_id, args.coding, info["id"])
+        logger.info("[终端] 会话 %s 在终端 %s 交互地接着编程对话「%s」", session_id, info["id"], args.coding)
+        # 这些界面启动慢、一直有动画：等久一点，只剩局部在动也算起来了
+        screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=60, json={
+            "idle_ms": 2500, "timeout_ms": 45000, "history": SCROLLED_CAP})
+        _last_seen.pop(info["id"], None)
+        text = render(info, screen, reason=screen.get("reason", ""))
+        tips = ("这段对话现在在终端里，用 send 输入（回答权限确认、发新的要求），读屏看它的进度；"
+                "做完用 close 关掉终端，对话就放开，之后又能用 coding_agent 发后台轮次。")
+        if screen.get("exited"):
+            coding.release_for(info)
+            tips = "程序很快就退出了：看上面的报错（找不到命令、会话 ID 失效、没登录等）。对话已放开。"
         return _ok(kwargs, f"{text}\n{tips}", {"terminal_id": info["id"]})
 
     # send ------------------------------------------------------------------------------------------
@@ -509,7 +568,11 @@ class TerminalTool(BaseTool):
             return _fail(kwargs, held)
         await service.request("DELETE", f"/sessions/{args.id}")
         _last_seen.pop(args.id, None)
-        return _ok(kwargs, f"终端 {args.id} 已关闭。")
+        from . import coding
+
+        released = coding.release_for(info)
+        note = f"编程对话「{(info.get('meta') or {}).get('coding', {}).get('name')}」已放开，可以接着用 coding_agent。" if released else ""
+        return _ok(kwargs, f"终端 {args.id} 已关闭。{note}")
 
     async def _list(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
         if not service.is_running():

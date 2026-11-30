@@ -60,6 +60,9 @@
             >
               <Hand class="ftp-btn-icon" /> {{ held ? '放开' : '接管' }}
             </button>
+            <button v-if="held && !selected.exited" :class="['ftp-btn', showKeys && 'ftp-btn-on']" title="显示/隐藏特殊按键（Esc、Ctrl、方向键等）" @click="toggleKeys">
+              <Keyboard class="ftp-btn-icon" /> 按键
+            </button>
             <button v-if="held && !selected.exited" class="ftp-btn" title="把终端大小调成正好填满这块区域" @click="view?.fitToPanel()">
               <Maximize2 class="ftp-btn-icon" /> 适应窗口
             </button>
@@ -73,6 +76,7 @@
           ref="view"
           :terminal-id="selected.id"
           :interactive="held && !selected.exited"
+          :show-keys="showKeys"
           @title="title = $event"
           @size="(c: number, r: number) => (size = `${c}×${r}`)"
           @exit="refresh"
@@ -88,7 +92,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ChevronLeft, Hand, Maximize2, Plus, SquareTerminal, X } from 'lucide-vue-next'
+import { ChevronLeft, Hand, Keyboard, Maximize2, Plus, SquareTerminal, X } from 'lucide-vue-next'
 import TerminalView from './TerminalView.vue'
 import { PREFIX, errorText, host, type TerminalInfo } from '../host'
 
@@ -106,6 +110,16 @@ const size = ref('')
 const view = ref<InstanceType<typeof TerminalView> | null>(null)
 const form = reactive({ place: 'host:', cwd: '', command: '', title: '', session_id: '' })
 let timer: number | undefined
+
+// 特殊按键栏：触屏设备默认打开，选择记在本机
+const KEYS_PREF = 'foxran_terminal_keybar'
+const savedKeys = localStorage.getItem(KEYS_PREF)
+const showKeys = ref(savedKeys !== null ? savedKeys === '1' : window.matchMedia?.('(pointer: coarse)').matches ?? false)
+
+function toggleKeys() {
+  showKeys.value = !showKeys.value
+  localStorage.setItem(KEYS_PREF, showKeys.value ? '1' : '0')
+}
 
 const selected = computed(() => terminals.value.find((t) => t.id === selectedId.value) || null)
 const held = computed(() => Boolean(selected.value?.meta?.held_by))
@@ -196,6 +210,9 @@ async function closeTerminal() {
 }
 
 onMounted(() => {
+  // 从任务面板“在网页终端打开”跳过来时带着 ?id=
+  const wanted = new URLSearchParams(location.search).get('id')
+  if (wanted) select(wanted)
   refresh()
   timer = window.setInterval(refresh, 3000)
 })
@@ -215,6 +232,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 .ftp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .ftp-btn-primary { border-color: transparent; background: hsl(var(--primary)); color: hsl(var(--primary-foreground)); }
 .ftp-btn-primary:hover:not(:disabled) { background: hsl(var(--primary) / 0.9); }
+.ftp-btn-on { border-color: hsl(var(--primary)); color: hsl(var(--primary)); }
 .ftp-btn-danger:hover:not(:disabled) { color: hsl(var(--destructive)); border-color: hsl(var(--destructive) / 0.5); }
 .ftp-btn-icon { width: 0.875rem; height: 0.875rem; }
 .ftp-form { display: flex; flex-direction: column; gap: 0.5rem; border: 1px solid hsl(var(--border)); border-radius: 0.75rem; padding: 0.75rem; background: hsl(var(--muted) / 0.2); }

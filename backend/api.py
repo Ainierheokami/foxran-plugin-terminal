@@ -57,6 +57,8 @@ class OpenRequest(BaseModel):
     command: str = ""
     title: str = ""
     session_id: str = ""        # 交给哪个会话的 agent 使用（可空）
+    coding_session_id: str = ""  # 在终端里交互地接着某个会话的编程对话（任务面板“在网页终端打开”）
+    coding_name: str = ""
     cols: Optional[int] = None
     rows: Optional[int] = None
 
@@ -64,6 +66,8 @@ class OpenRequest(BaseModel):
 @router.post(f"{PREFIX}/sessions", dependencies=[Depends(require_auth)])
 async def open_session(body: OpenRequest) -> Dict[str, Any]:
     cfg = load_config()
+    if body.coding_name:
+        return await _open_coding(body, cfg)
     try:
         place = operator_place(body.kind, body.name, body.cwd, body.command, cfg)
     except (LocationError, ValueError) as exc:
@@ -100,12 +104,45 @@ async def open_session(body: OpenRequest) -> Dict[str, Any]:
     return info
 
 
-@router.delete(f"{PREFIX}/sessions/{{terminal_id}}", dependencies=[Depends(require_auth)])
-async def close_session(terminal_id: str) -> Dict[str, Any]:
+async def _open_coding(body: OpenRequest, cfg: TerminalConfig) -> Dict[str, Any]:
+    """The operator continues an agent's coding conversation in the web terminal, holding the keyboard."""
+    from . import coding
+
+    session_id = body.coding_session_id.strip()
     try:
-        return await service.request("DELETE", f"/sessions/{terminal_id}")
+        place, conversation = coding.coding_place(session_id, body.coding_name, cfg)
+    except (LocationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    meta = {
+        "session_id": session_id, "opened_by": "operator", "name": body.title.strip()[:40] or body.coding_name,
+        "place": place.label, "kind": place.kind, "target": str(conversation.get("target") or ""),
+        "shell": place.shell_kind, "command": describe_argv(place.argv), "cwd": place.display_cwd,
+        "coding": {"session_id": session_id, "name": body.coding_name}, "held_by": OPERATOR,
+    }
+    try:
+        info = await service.request("POST", "/sessions", json={
+            "argv": place.argv, "cwd": place.cwd, "env": place.env,
+            "cols": body.cols or cfg.cols, "rows": body.rows or cfg.rows,
+            "scrollback": cfg.scrollback, "idle_close_secs": cfg.idle_close_minutes * 60, "meta": meta,
+        })
     except service.TerminalServiceError as exc:
         raise _http_error(exc)
+    coding.hold(session_id, body.coding_name, info["id"])
+    logger.info("[终端] 操作员在终端 %s 接着编程对话「%s」：%s", info.get("id"), body.coding_name, describe_argv(place.argv))
+    return info
+
+
+@router.delete(f"{PREFIX}/sessions/{{terminal_id}}", dependencies=[Depends(require_auth)])
+async def close_session(terminal_id: str) -> Dict[str, Any]:
+    from . import coding
+
+    try:
+        info = await service.request("GET", f"/sessions/{terminal_id}")
+        result = await service.request("DELETE", f"/sessions/{terminal_id}")
+    except service.TerminalServiceError as exc:
+        raise _http_error(exc)
+    coding.release_for(info)
+    return result
 
 
 class MetaUpdate(BaseModel):
@@ -162,6 +199,31 @@ async def put_config(body: ConfigUpdate) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     save_config(cfg)
     return _config_payload(cfg)
+
+
+class KeysUpdate(BaseModel):
+    keys: list
+
+
+@router.get(f"{PREFIX}/keys", dependencies=[Depends(require_auth)])
+async def get_keys() -> Dict[str, Any]:
+    return {"keys": [k.model_dump() for k in load_config().custom_keys]}
+
+
+@router.post(f"{PREFIX}/keys", dependencies=[Depends(require_auth)])
+async def put_keys(body: KeysUpdate) -> Dict[str, Any]:
+    """The key bar's own combos; saved in terminal.yaml so every device sees the same ones."""
+    raw = load_config().model_dump()
+    raw["custom_keys"] = body.keys
+    try:
+        cfg = validate(raw)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        raise HTTPException(status_code=400, detail=f"{'.'.join(str(p) for p in first.get('loc', ()))}: {first.get('msg', '无效')}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    save_config(cfg)
+    return {"keys": [k.model_dump() for k in cfg.custom_keys]}
 
 
 # --- live view -----------------------------------------------------------------------------------

@@ -1,22 +1,27 @@
 <template>
-  <div class="ftv">
-    <div ref="box" class="ftv-box" @click="focus" />
-    <div v-if="state !== 'live'" class="ftv-overlay">
-      <span v-if="state === 'connecting'">正在连接…</span>
-      <span v-else-if="state === 'closed'">连接断开，{{ retryIn }} 秒后重连</span>
-      <span v-else-if="state === 'error'">{{ errorMessage }}</span>
+  <div class="ftv-wrap">
+    <div class="ftv">
+      <div ref="box" class="ftv-box" @click="focus" />
+      <div v-if="state !== 'live'" class="ftv-overlay">
+        <span v-if="state === 'connecting'">正在连接…</span>
+        <span v-else-if="state === 'closed'">连接断开，{{ retryIn }} 秒后重连</span>
+        <span v-else-if="state === 'error'">{{ errorMessage }}</span>
+      </div>
     </div>
+    <KeyBar v-if="interactive && showKeys" :modifiers="modifiers" @key="pressKey" @sequence="pressSequence" @modifier="toggleModifier" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { PREFIX, wsOrigin, wsProtocol, wsToken } from '../host'
+import KeyBar from './KeyBar.vue'
+import { ctrlChar, encodeKey, encodeSequence, splitMods } from '../keys'
 
-const props = defineProps<{ terminalId: string; interactive: boolean }>()
+const props = defineProps<{ terminalId: string; interactive: boolean; showKeys?: boolean }>()
 const emit = defineEmits<{
   (e: 'title', title: string): void
   (e: 'exit', code: number | null): void
@@ -27,6 +32,8 @@ const box = ref<HTMLElement | null>(null)
 const state = ref<'connecting' | 'live' | 'closed' | 'error'>('connecting')
 const errorMessage = ref('')
 const retryIn = ref(0)
+// 按键栏的 Ctrl / Alt：按一下作用于下一个键或下一个输入的字符
+const modifiers = reactive({ ctrl: false, alt: false })
 
 let term: Terminal | null = null
 let fit: FitAddon | null = null
@@ -53,7 +60,7 @@ function createTerminal() {
   fit = new FitAddon()
   term.loadAddon(fit)
   term.open(box.value as HTMLElement)
-  term.onData((data) => send({ type: 'input', data }))
+  term.onData((data) => send({ type: 'input', data: applyModifiers(data) }))
   term.onBinary((data) => send({ type: 'input', data }))
 }
 
@@ -155,6 +162,47 @@ function scheduleRetry() {
   }, delay * 1000)
 }
 
+/** Typed text with the sticky Ctrl / Alt from the key bar applied to its first character. */
+function applyModifiers(data: string): string {
+  if (!modifiers.ctrl && !modifiers.alt) return data
+  let out = data
+  if (modifiers.ctrl && data.length >= 1) {
+    const c = ctrlChar(data[0])
+    if (c !== null) out = c + data.slice(1)
+  }
+  if (modifiers.alt) out = '\x1b' + out
+  modifiers.ctrl = modifiers.alt = false
+  return out
+}
+
+function appCursor(): boolean {
+  return term?.modes.applicationCursorKeysMode ?? false
+}
+
+/** A built-in key-bar key ("Up", "C-c", "|"), with the sticky Ctrl / Alt added. */
+function pressKey(name: string) {
+  const { mods, key } = splitMods(name)
+  mods.ctrl ||= modifiers.ctrl
+  mods.alt ||= modifiers.alt
+  modifiers.ctrl = modifiers.alt = false
+  const bytes = encodeKey(key, mods, appCursor())
+  if (bytes) send({ type: 'input', data: bytes })
+  term?.focus()
+}
+
+/** A user-defined key: a whole sequence such as "C-b d". */
+function pressSequence(sequence: string) {
+  modifiers.ctrl = modifiers.alt = false
+  const encoded = encodeSequence(sequence, appCursor())
+  if ('bytes' in encoded) send({ type: 'input', data: encoded.bytes })
+  term?.focus()
+}
+
+function toggleModifier(name: 'ctrl' | 'alt') {
+  modifiers[name] = !modifiers[name]
+  term?.focus()
+}
+
 /** Resize the PTY to what fits the panel (only while the operator holds the terminal). */
 function fitToPanel() {
   const dims = fit?.proposeDimensions()
@@ -190,7 +238,8 @@ defineExpose({ fitToPanel, focus })
 </script>
 
 <style scoped>
-.ftv { position: relative; flex: 1; min-height: 0; display: flex; overflow: auto; background: #1e1e1e; border-radius: 0.5rem; }
+.ftv-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 0.5rem; overflow: hidden; background: #1e1e1e; }
+.ftv { position: relative; flex: 1; min-height: 0; display: flex; overflow: auto; background: #1e1e1e; }
 .ftv-box { flex: 1; min-width: 0; min-height: 0; padding: 0.5rem; }
 .ftv-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgb(0 0 0 / 0.45); color: #e5e5e5; font-size: 0.8125rem; pointer-events: none; }
 </style>

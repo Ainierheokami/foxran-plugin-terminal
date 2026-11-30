@@ -21,6 +21,14 @@ def _config_path() -> Path:
     return CONFIG_DIR / "terminal.yaml"
 
 
+class CustomKey(BaseModel):
+    label: str = Field(..., min_length=1, max_length=12)
+    keys: str = Field(..., min_length=1, max_length=200)
+
+
+MAX_CUSTOM_KEYS = 40
+
+
 class TerminalConfig(BaseModel):
     cols: int = Field(120, description="新开终端的列数")
     rows: int = Field(36, description="新开终端的行数")
@@ -37,6 +45,8 @@ class TerminalConfig(BaseModel):
                                      description="Windows 宿主机项目用的 shell")
     shell_unix: List[str] = Field(default_factory=lambda: ["bash", "-l"],
                                   description="Linux / WSL 项目和 SSH 目标用的 shell")
+    custom_keys: List[CustomKey] = Field(default_factory=list,
+                                         description="网页终端按键栏里自己加的按键/组合键（在按键栏上用＋添加）")
 
 
 RANGES = {
@@ -74,6 +84,8 @@ def validate(raw: dict) -> TerminalConfig:
                 if not low <= getattr(cfg, name) <= high]
     if not cfg.shell_windows or not cfg.shell_unix:
         problems.append("shell 不能为空")
+    if len(cfg.custom_keys) > MAX_CUSTOM_KEYS:
+        problems.append(f"自定义按键最多 {MAX_CUSTOM_KEYS} 个")
     if problems:
         raise ValueError("；".join(problems))
     return cfg

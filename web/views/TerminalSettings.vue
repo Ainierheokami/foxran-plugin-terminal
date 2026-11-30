@@ -134,7 +134,8 @@ async function save() {
 }
 
 function resetDefaults() {
-  apply({ config: { ...defaults.value }, defaults: defaults.value, descriptions: descriptions.value, ranges: ranges.value, service_running: serviceRunning.value })
+  // 自定义按键是在按键栏上加的，恢复默认值时保留
+  apply({ config: { ...defaults.value, custom_keys: cfg.value?.custom_keys || [] }, defaults: defaults.value, descriptions: descriptions.value, ranges: ranges.value, service_running: serviceRunning.value })
   dirty.value = true
 }
 

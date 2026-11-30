@@ -41,6 +41,7 @@ service_mod = sys.modules[f"{pkg.__name__}.backend.service"]
 locations_mod = sys.modules[f"{pkg.__name__}.backend.locations"]
 config_mod = sys.modules[f"{pkg.__name__}.backend.config"]
 shell_mod = sys.modules[f"{pkg.__name__}.backend.shell"]
+coding_mod = sys.modules[f"{pkg.__name__}.backend.coding"]
 
 
 # --- pure logic --------------------------------------------------------------------------------
@@ -383,3 +384,80 @@ def test_old_kept_foxterm_is_replaced_when_idle(foxterm, monkeypatch):
     asyncio.run(service_mod._check_version(foxterm))
     assert restarted == [], "terminals open: left alone"
     _call("DELETE", f"/sessions/{info['id']}")
+
+
+@pytest.fixture
+def conversations(monkeypatch, tmp_path):
+    from app.projects import coding_agents
+
+    store = coding_agents.Conversations(path=tmp_path / "conversations.json")
+    monkeypatch.setattr(coding_agents, "_conversations", store)
+    monkeypatch.setattr(coding_agents, "get_conversations", lambda: store)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "claude"
+    fake.write_text("#!/bin/bash\necho \"FAKE-CLAUDE args: $*\"\nread -p '> ' line\necho \"got: $line\"\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    config = {"coding_agents": [{"name": "claude", "driver": "claude", "command": "claude", "args": []}]}
+    from app.config import projects_config
+
+    monkeypatch.setattr(projects_config, "load_projects_config", lambda: config)
+    work = tmp_path / "work"
+    work.mkdir()
+    store.save({"session_id": "webui:c1", "name": "fix-bug", "agent": "claude", "target": "", "resume_id": "abc-123",
+                "turns": 2, "launch": {"cwd": str(work), "wsl": None}})
+    return store
+
+
+def test_interactive_program_per_driver():
+    program = coding_mod._program
+    claude = {"name": "c", "driver": "claude", "command": "claude", "interactive_args": ["--permission-mode", "default"]}
+    assert program(claude, "id1") == ["claude", "--permission-mode", "default", "--resume", "id1"]
+    assert program(claude, "") == ["claude", "--permission-mode", "default"]
+    assert program({"driver": "codex", "command": "codex"}, "id2") == ["codex", "resume", "id2"]
+    assert program({"driver": "agy", "command": "agy"}, "id3") == ["agy", "--conversation", "id3"]
+    with pytest.raises(locations_mod.LocationError, match="plain"):
+        program({"name": "x", "driver": "plain", "command": "x"}, "")
+
+
+def test_coding_place_refuses_plain_running_and_held(conversations):
+    cfg = config_mod.TerminalConfig()
+    place, _ = coding_mod.coding_place("webui:c1", "fix-bug", cfg)
+    assert place.argv[-2:] == ["--resume", "abc-123"] and place.argv[0].endswith("claude")
+    with pytest.raises(locations_mod.LocationError, match="没有名为「nope」"):
+        coding_mod.coding_place("webui:c1", "nope", cfg)
+    coding_mod.hold("webui:c1", "fix-bug", "t1")
+    with pytest.raises(locations_mod.LocationError, match="已经被 网页终端 t1"):
+        coding_mod.coding_place("webui:c1", "fix-bug", cfg)
+    assert not coding_mod.release("webui:c1", "fix-bug", "t2"), "another terminal cannot release it"
+    assert coding_mod.release("webui:c1", "fix-bug", "t1")
+
+
+@live
+def test_coding_conversation_in_terminal(foxterm, project, conversations):
+    from app.tools.core.background_jobs import send_turn
+
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="webui:c1", platform="webui")
+    opened = _run(tool, ctx, action="open", coding="fix-bug")
+    assert opened.success, opened.error
+    assert "FAKE-CLAUDE args: --resume abc-123" in opened.data
+    terminal_id = opened.metadata["terminal_id"]
+    held = conversations.get("webui:c1", "fix-bug")["held_by"]
+    assert held == coding_mod.holder_label(terminal_id)
+    job, reason = asyncio.run(send_turn(ctx, "fix-bug", "another background turn"))
+    assert job is None and f"网页终端 {terminal_id}" in reason, "no background turn while the terminal holds it"
+
+    answered = _run(tool, ctx, action="send", id=terminal_id, text="yes please\n")
+    assert "got: yes please" in answered.data
+
+    # the program exited: the sweeper releases the conversation
+    service_mod._client = None
+    asyncio.run(coding_mod.sweep_once())
+    assert not conversations.get("webui:c1", "fix-bug").get("held_by")
+
+    # again, this time closed by the agent
+    again = _run(tool, ctx, action="open", coding="fix-bug")
+    closed = _run(tool, ctx, action="close", id=again.metadata["terminal_id"])
+    assert "已放开" in closed.data and not conversations.get("webui:c1", "fix-bug").get("held_by")
