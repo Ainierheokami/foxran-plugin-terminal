@@ -409,6 +409,11 @@ class TerminalTool(BaseTool):
         from . import coding
 
         session_id = _session_id(session_ctx)
+        live = await coding.live_terminal(session_id, args.coding.strip())
+        if live is not None:
+            screen = await service.request("GET", f"/sessions/{live['id']}/screen", params={"history": SCROLLED_CAP})
+            return _ok(kwargs, render(live, screen, force=True) + "\n这段对话已经在这个终端里了：发新的要求用 coding_agent send"
+                       "（会等它做完再唤醒你），回答确认或按特殊键用 send。", {"terminal_id": live["id"]})
         place, conversation = coding.coding_place(session_id, args.coding.strip(), cfg)
         if place.kind == "ssh":
             from app.projects.ssh_targets import check_access

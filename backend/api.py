@@ -110,6 +110,13 @@ async def _open_coding(body: OpenRequest, cfg: TerminalConfig) -> Dict[str, Any]
 
     session_id = body.coding_session_id.strip()
     try:
+        live = await coding.live_terminal(session_id, body.coding_name)
+    except service.TerminalServiceError as exc:
+        raise _http_error(exc)
+    if live is not None:
+        # 这段对话已经在终端里跑着（agent 的交互模式）：直接看那个终端，要接管键盘在终端页点接管
+        return live
+    try:
         place, conversation = coding.coding_place(session_id, body.coding_name, cfg)
     except (LocationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))

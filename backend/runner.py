@@ -1,0 +1,331 @@
+"""coding_agent turns in the tool's own interface (a host coding runner, see app/projects/coding_runners.py).
+
+With ``coding_interactive`` on, each turn of a Claude Code / Codex / agy conversation is typed
+into the tool's interactive interface in a terminal instead of running ``claude -p`` & co. The
+terminal stays open between turns, so the next turn continues the same live session; the
+operator can watch it on the terminal page, and the agent can answer permission prompts and
+menus (they end the turn: the screen stops and shows the question).
+
+A turn is a host background job owned by this runner: it ends when the screen has been still
+for ``coding_settle_seconds`` and no "esc to interrupt" (the tools' working indicator) is on it,
+or when the program exits. The job's output is the screen from where the prompt was typed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+
+from app.logger import setup_logger
+
+from . import coding, service
+from .config import TerminalConfig, load_config
+from .locations import LocationError, describe_argv
+
+logger = setup_logger(__name__)
+
+NAME = "terminal"
+# Claude Code / Codex 干活时底部有这行；问确认时是 "Esc to cancel"，不算在忙
+BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
+STUCK_SECONDS = 180          # 一直显示在忙、画面却不动：当作停下
+READY_TIMEOUT_MS = 45_000
+OUTPUT_HISTORY_CAP = 3000
+
+_watchers: Dict[str, asyncio.Task] = {}
+_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+class TerminalRunner:
+    name = NAME
+
+    def accepts(self, agent: Dict[str, Any]) -> bool:
+        return bool(load_config().coding_interactive) and agent.get("driver") in coding.DRIVERS
+
+    async def start(self, turn: Any) -> Dict[str, Any]:
+        return await start_turn(turn)
+
+    def cancel(self, job: Dict[str, Any]) -> None:
+        if _loop is None or _loop.is_closed():
+            _jobs().finish_external(job["job_id"], "cancelled")
+            return
+        asyncio.run_coroutine_threadsafe(_cancel(job), _loop)
+
+
+def _jobs():
+    from app.projects.background import get_jobs
+
+    return get_jobs()
+
+
+def register() -> None:
+    global _loop
+    from app.projects.coding_runners import register_runner
+
+    _loop = asyncio.get_running_loop()
+    register_runner(TerminalRunner())
+
+
+def unregister() -> None:
+    from app.projects.coding_runners import unregister_runner
+
+    unregister_runner(NAME)
+    for task in list(_watchers.values()):
+        task.cancel()
+    _watchers.clear()
+
+
+# --- starting a turn ------------------------------------------------------------------------------
+
+def _env_overrides(location: Any) -> Dict[str, str]:
+    """What the host would change in a coding tool's environment (scratch git ceiling, rg on PATH...)."""
+    try:
+        from app.tools.core.background_jobs import coding_env
+
+        env = coding_env(location) or {}
+    except Exception:
+        return {}
+    return {k: v for k, v in env.items() if os.environ.get(k) != v}
+
+
+async def start_turn(turn: Any) -> Dict[str, Any]:
+    from app.projects.coding_runners import RunnerUnavailable
+
+    cfg = load_config()
+    try:
+        info = await coding.live_terminal(turn.session_id, turn.name)
+        if info is not None and turn.fresh:
+            # 重开对话：旧界面里的上下文不要了
+            await service.request("DELETE", f"/sessions/{info['id']}")
+            info = None
+    except service.TerminalServiceError as exc:
+        raise RunnerUnavailable(str(exc)) from exc
+    resume_id = turn.resume_id
+    if info is None:
+        info, resume_id = await _open(turn, cfg)
+    elif (info.get("meta") or {}).get("held_by"):
+        raise LocationError(f"操作员正在终端 {info['id']} 里接管这段对话，等对方放开后再发。")
+    await asyncio.to_thread(coding.set_terminal, turn.session_id, turn.name, info["id"])
+
+    before = await service.request("GET", f"/sessions/{info['id']}/screen")
+    anchor = _anchor(before)
+    items: List[Dict[str, Any]] = []
+    if "\n" in turn.prompt.strip():
+        items.append({"text": turn.prompt.strip(), "paste": True})
+    else:
+        items.append({"text": turn.prompt.strip()})
+    # 紧跟在文字后面的回车有的界面会当成输入的一部分，隔一下
+    items += [{"sleep_ms": 300}, {"key": "Enter"}]
+    await service.request("POST", f"/sessions/{info['id']}/input", json={"items": items})
+    meta = {"terminal_id": info["id"], "anchor": anchor}
+    await asyncio.to_thread(_jobs().update, turn.job_id, meta={**_jobs().get(turn.job_id)["meta"], **meta})
+    _watch(turn.job_id, info["id"], anchor, cfg)
+    logger.info("[终端] 编程对话「%s」这一轮在终端 %s 里跑（任务 %s）", turn.name, info["id"], turn.job_id)
+    return {"resume_id": resume_id, "meta": meta}
+
+
+async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
+    from app.projects.coding_runners import RunnerUnavailable
+
+    agent = turn.agent
+    resume_id = turn.resume_id
+    new_session = ""
+    if not resume_id and agent["driver"] == "claude":
+        # Claude Code 可以指定新会话的 ID：记下来，终端关掉后还能 --resume 接着
+        new_session = resume_id = str(uuid.uuid4())
+    program = coding._program(agent, resume_id, new_session)
+    location = turn.location
+    target = location.target_name
+    cwd = location.remote_cwd if target else location.host_cwd
+    wsl = [location.wsl_location.distro, location.wsl_location.linux_path] if location.wsl_location else None
+    place = coding.place_for(agent, program, target, cwd, wsl, turn.name, cfg,
+                             env=None if target else _env_overrides(location))
+    meta = {
+        "session_id": turn.session_id, "opened_by": "agent", "name": turn.name[:40],
+        "place": place.label, "kind": place.kind, "target": target, "shell": place.shell_kind,
+        "command": describe_argv(place.argv), "cwd": place.display_cwd,
+        "coding": {"session_id": turn.session_id, "name": turn.name, "turns": True},
+    }
+    try:
+        info = await service.request("POST", "/sessions", json={
+            "argv": place.argv, "cwd": place.cwd, "env": place.env, "cols": cfg.cols, "rows": cfg.rows,
+            "scrollback": cfg.scrollback, "idle_close_secs": cfg.idle_close_minutes * 60, "meta": meta,
+        })
+    except service.TerminalServiceError as exc:
+        if exc.status in (0, 502, 503):
+            raise RunnerUnavailable(str(exc)) from exc
+        raise
+    logger.info("[终端] 编程对话「%s」在终端 %s 里打开：%s", turn.name, info["id"], describe_argv(place.argv))
+    # 等界面起来：启动慢、一直有动画，只剩局部在动也算起来了
+    screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=60, json={
+        "idle_ms": 2500, "timeout_ms": READY_TIMEOUT_MS})
+    if screen.get("exited"):
+        text = "\n".join(line for line in screen.get("lines") or [] if line.strip())[-1500:]
+        raise LocationError(f"{place.label} 启动后马上退出了（退出码 {screen.get('exit_code')}）：\n{text}")
+    return info, resume_id
+
+
+def _anchor(screen: Dict[str, Any]) -> int:
+    """Absolute line (history counted) from which this turn's output starts: the input line."""
+    size = int(screen.get("history_size") or 0)
+    lines = screen.get("lines") or []
+    row = int((screen.get("cursor") or {}).get("row", -1))
+    if not 0 <= row < len(lines):
+        row = max((i for i, line in enumerate(lines) if line.strip()), default=0)
+    return size + row
+
+
+# --- watching a turn ------------------------------------------------------------------------------
+
+def _watch(job_id: str, terminal_id: str, anchor: int, cfg: TerminalConfig) -> None:
+    old = _watchers.pop(job_id, None)
+    if old is not None:
+        old.cancel()
+    task = asyncio.create_task(_run(job_id, terminal_id, anchor, cfg.coding_settle_seconds))
+    _watchers[job_id] = task
+    task.add_done_callback(lambda _: _watchers.pop(job_id, None) if _watchers.get(job_id) is task else None)
+
+
+async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) -> None:
+    jobs = _jobs()
+    try:
+        job = await asyncio.to_thread(jobs.get, job_id)
+        deadline = float(job.get("started_at") or time.time()) + float(job.get("max_seconds") or 3600)
+        busy_since: Optional[float] = None
+        await asyncio.sleep(1.0)
+        while True:
+            if time.time() > deadline:
+                await _press(terminal_id, "Escape")
+                await _finish(job_id, terminal_id, anchor, "timed_out", note="到了后台任务时限，已按 Esc 打断。")
+                return
+            try:
+                screen = await service.request("POST", f"/sessions/{terminal_id}/wait", timeout=60, json={
+                    "idle_ms": settle_seconds * 1000, "timeout_ms": 30_000})
+            except service.TerminalServiceError as exc:
+                if exc.status == 404:
+                    await _finish(job_id, terminal_id, anchor, "lost", note="终端已经关掉了。")
+                    return
+                logger.warning("[终端] 等编程对话终端 %s 失败: %s", terminal_id, exc)
+                await asyncio.sleep(5)
+                continue
+            if screen.get("exited"):
+                code = screen.get("exit_code")
+                await _finish(job_id, terminal_id, anchor, "succeeded" if code in (0, None) else "failed",
+                              exit_code=code, note=f"程序已退出（退出码 {code}），终端结束了；下一轮会重新打开。")
+                return
+            if screen.get("reason") not in ("idle", "partial", "refreshing"):
+                continue
+            busy = BUSY.search("\n".join(screen.get("lines") or []))
+            if not busy:
+                await _finish(job_id, terminal_id, anchor, "succeeded")
+                return
+            if screen.get("reason") == "idle":
+                busy_since = busy_since or time.time()
+                if time.time() - busy_since >= STUCK_SECONDS:
+                    await _finish(job_id, terminal_id, anchor, "succeeded",
+                                  note=f"界面显示还在工作，但已经 {STUCK_SECONDS} 秒没有变化，可能卡住了；看画面判断。")
+                    return
+            else:
+                busy_since = None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("[终端] 跟踪编程对话任务 %s 出错: %s", job_id, exc, exc_info=True)
+        try:
+            await _finish(job_id, terminal_id, anchor, "failed", note=f"跟踪这一轮时出错：{exc}")
+        except Exception:
+            pass
+
+
+async def _press(terminal_id: str, key: str) -> None:
+    try:
+        await service.request("POST", f"/sessions/{terminal_id}/input", json={"items": [{"key": key}]})
+    except service.TerminalServiceError:
+        pass
+
+
+async def _finish(job_id: str, terminal_id: str, anchor: int, state: str, *, exit_code: Optional[int] = None,
+                  note: str = "") -> None:
+    text = ""
+    try:
+        text = await _output(terminal_id, anchor)
+    except service.TerminalServiceError:
+        pass
+    if note:
+        text = f"{text}\n\n（{note}）" if text else f"（{note}）"
+    jobs = _jobs()
+    if text:
+        await asyncio.to_thread(jobs.write_external, job_id, text + "\n")
+    await asyncio.to_thread(jobs.finish_external, job_id, state, exit_code)
+    if state == "lost" or exit_code is not None:
+        job = await asyncio.to_thread(jobs.get, job_id)
+        meta = job.get("meta") or {}
+        await asyncio.to_thread(coding.set_terminal, str(job.get("session_id") or ""),
+                                str(meta.get("conversation") or ""), "", terminal_id)
+
+
+async def _output(terminal_id: str, anchor: int) -> str:
+    """The screen from the turn's input line on (scrolled-off lines included)."""
+    now = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": 0})
+    size = int(now.get("history_size") or 0)
+    want = max(0, min(size - anchor, OUTPUT_HISTORY_CAP))
+    screen = now
+    if want:
+        screen = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": want})
+        size = int(screen.get("history_size") or 0)
+    history = list(screen.get("history") or [])
+    lines = list(screen.get("lines") or [])
+    first = size - len(history)
+    numbered = [(first + i, line) for i, line in enumerate(history)] + [(size + i, line) for i, line in enumerate(lines)]
+    picked = [line for at, line in numbered if at >= anchor] if anchor <= size + len(lines) else []
+    if sum(1 for line in picked if line.strip()) < 2:
+        picked = lines  # 清过屏或整屏重画：给整个画面
+    while picked and not picked[-1].strip():
+        picked.pop()
+    while picked and not picked[0].strip():
+        picked.pop(0)
+    return "\n".join(line.rstrip() for line in picked)
+
+
+async def _cancel(job: Dict[str, Any]) -> None:
+    meta = job.get("meta") or {}
+    terminal_id = str(meta.get("terminal_id") or "")
+    job_id = job["job_id"]
+    task = _watchers.pop(job_id, None)
+    if task is not None:
+        task.cancel()
+    if terminal_id:
+        await _press(terminal_id, "Escape")
+        await asyncio.sleep(1.5)  # 让画面显示出被打断
+    await _finish(job_id, terminal_id, int(meta.get("anchor") or 0), "cancelled", note="已按 Esc 打断这一轮。")
+
+
+# --- after a host restart -------------------------------------------------------------------------
+
+async def adopt_orphans() -> int:
+    """Pick up this runner's turns still marked running (host restarted while they ran)."""
+    jobs = _jobs()
+    running = [j for j in await asyncio.to_thread(jobs.running) if j.get("external") == NAME and j["job_id"] not in _watchers]
+    if not running:
+        return 0
+    alive: Dict[str, bool] = {}
+    if service.is_running():
+        try:
+            listing = await service.request("GET", "/sessions")
+            alive = {s["id"]: not s.get("exited") for s in listing.get("sessions") or []}
+        except service.TerminalServiceError:
+            return 0
+    cfg = load_config()
+    for job in running:
+        meta = job.get("meta") or {}
+        terminal_id = str(meta.get("terminal_id") or "")
+        if terminal_id and alive.get(terminal_id):
+            _watch(job["job_id"], terminal_id, int(meta.get("anchor") or 0), cfg)
+            logger.info("[终端] 接回编程对话任务 %s（终端 %s）", job["job_id"], terminal_id)
+        else:
+            await asyncio.to_thread(jobs.write_external, job["job_id"], "（终端已经不在了，这一轮没跟踪到结束。）\n")
+            await asyncio.to_thread(jobs.finish_external, job["job_id"], "lost")
+    return len(running)

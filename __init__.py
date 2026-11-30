@@ -7,6 +7,7 @@
 from app.logger import setup_logger
 
 from .backend.api import router
+from .backend import runner
 from .backend.coding import start_sweeper, stop_sweeper
 from .backend.service import close_client, ensure_token
 from .backend.tools import TOOLS
@@ -20,10 +21,13 @@ async def startup() -> None:
     ensure_token()
     # 终端里交互地接着的编程对话：终端结束后把锁放开
     start_sweeper()
+    # coding_agent 的每一轮可以改在终端里用工具自己的界面跑（设置里可关）
+    runner.register()
     logger.info("交互终端插件已启动")
 
 
 async def shutdown() -> None:
+    runner.unregister()
     stop_sweeper()
     await close_client()
 

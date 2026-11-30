@@ -461,3 +461,90 @@ def test_coding_conversation_in_terminal(foxterm, project, conversations):
     again = _run(tool, ctx, action="open", coding="fix-bug")
     closed = _run(tool, ctx, action="close", id=again.metadata["terminal_id"])
     assert "已放开" in closed.data and not conversations.get("webui:c1", "fix-bug").get("held_by")
+
+
+runner_mod = sys.modules[f"{pkg.__name__}.backend.runner"]
+
+FAKE_TUI = r'''#!/bin/bash
+echo "FAKE-TUI args: $*"
+while true; do
+  read -p '> ' line || exit 0
+  line=${line//$'\e'/}  # 真的工具自己处理 Esc；这里丢掉被打断时按的 Esc
+  [ "$line" = "quit" ] && exit 3
+  n=3; [ "$line" = "slow" ] && n=25
+  for i in $(seq $n); do printf '\r* working %s (esc to interrupt)' "$i"; sleep 0.4; done
+  printf '\r\033[K'
+  echo "* done: $line"
+done
+'''
+
+
+@live
+def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversations, monkeypatch, tmp_path):
+    from app.projects import background as bg
+    from app.projects.coding_runners import CodingTurn
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    (tmp_path / "bin" / "claude").write_text(FAKE_TUI)
+    config_mod.save_config(config_mod.TerminalConfig(coding_settle_seconds=2))
+    work = tmp_path / "work"
+    agent = {"name": "claude", "driver": "claude", "command": "claude", "interactive_args": []}
+
+    async def turn(prompt):
+        job = jobs.start_external(owner="terminal", session_id="webui:c1", kind="coding", display=prompt,
+                                  location_label="项目", max_seconds=600, max_running=5,
+                                  meta={"conversation": "fix-bug", "driver": "terminal"})
+        started = await runner_mod.start_turn(CodingTurn(
+            job_id=job["job_id"], session_id="webui:c1", name="fix-bug", prompt=prompt, agent=agent,
+            location=bg.Location(label="项目", host_cwd=str(work)), resume_id="abc-123", fresh=False))
+        return job["job_id"], started
+
+    async def finished(job_id, seconds=30):
+        for _ in range(seconds * 10):
+            job = jobs.get(job_id)
+            if job["state"] != "running":
+                return job, jobs.read(job_id, 0, True)[0]
+            await asyncio.sleep(0.1)
+        raise AssertionError("turn did not finish")
+
+    async def scenario():
+        runner_mod.register()
+        try:
+            first, started = await turn("make it blue")
+            terminal_id = started["meta"]["terminal_id"]
+            job, text = await finished(first)
+            assert job["state"] == "succeeded" and "* done: make it blue" in text, text
+            assert text.startswith("> make it blue"), "only this turn, from the input line on"
+            screen = await service_mod.request("GET", f"/sessions/{terminal_id}/screen")
+            assert "FAKE-TUI args: --resume abc-123" in screen["lines"][0]
+            assert conversations.get("webui:c1", "fix-bug")["terminal_id"] == terminal_id
+
+            second, again = await turn("now green")
+            assert again["meta"]["terminal_id"] == terminal_id, "the next turn reuses the open interface"
+            job, text = await finished(second)
+            assert "* done: now green" in text and "make it blue" not in text, text
+
+            slow, _ = await turn("slow")
+            await asyncio.sleep(1.5)
+            assert jobs.get(slow)["state"] == "running", "still working: the indicator is on screen"
+            await asyncio.to_thread(jobs.cancel, slow)
+            job, text = await finished(slow, 10)
+            assert job["state"] == "cancelled" and "Esc" in text
+
+            # 操作员接管着终端时，agent 的这一轮不发进去
+            await service_mod.request("PATCH", f"/sessions/{terminal_id}/meta", json={"held_by": "webui"})
+            with pytest.raises(locations_mod.LocationError, match="操作员正在终端"):
+                await turn("x")
+            await service_mod.request("PATCH", f"/sessions/{terminal_id}/meta", json={"held_by": None})
+
+            await asyncio.sleep(9)  # the slow one is still printing; let it settle before quitting
+            last, _ = await turn("quit")
+            job, text = await finished(last)
+            assert job["state"] == "failed" and job["exit_code"] == 3 and "退出码 3" in text, (job, text)
+            assert not conversations.get("webui:c1", "fix-bug").get("terminal_id")
+        finally:
+            runner_mod.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())

@@ -13,6 +13,11 @@ idle_close_minutes: 120
 wait_idle_ms: 1500
 # 一次等待最长多少秒（单次工具调用的上限）
 max_wait_seconds: 300
+# 编程工具（coding_agent 的 Claude Code / Codex / agy）优先在交互终端里用它自己的界面跑；
+# false 则照旧非交互后台运行（claude -p、codex exec）
+coding_interactive: true
+# 交互终端里的编程工具画面多少秒不变（且没有“esc to interrupt”）算这一轮做完
+coding_settle_seconds: 5
 # 审批：open = 开终端时问一次（逐项确认模式下每条提交的输入都问）；each_line = 每次提交输入都按命令审批
 approval: open
 # 本机终端用的 shell。Windows 宿主机项目

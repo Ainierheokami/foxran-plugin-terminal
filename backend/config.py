@@ -45,6 +45,9 @@ class TerminalConfig(BaseModel):
                                      description="Windows 宿主机项目用的 shell")
     shell_unix: List[str] = Field(default_factory=lambda: ["bash", "-l"],
                                   description="Linux / WSL 项目和 SSH 目标用的 shell")
+    coding_interactive: bool = Field(
+        True, description="编程工具（coding_agent 的 Claude Code / Codex / agy）优先在交互终端里用它自己的界面跑；关掉则照旧非交互后台运行")
+    coding_settle_seconds: int = Field(5, description="交互终端里的编程工具画面多少秒不变（且没有在工作的提示）算这一轮做完")
     custom_keys: List[CustomKey] = Field(default_factory=list,
                                          description="网页终端按键栏里自己加的按键/组合键（在按键栏上用＋添加）")
 
@@ -58,6 +61,7 @@ RANGES = {
     "wait_idle_ms": (200, 60000),
     "max_wait_seconds": (5, 600),
     "command_idle_seconds": (2, 600),
+    "coding_settle_seconds": (2, 120),
 }
 
 

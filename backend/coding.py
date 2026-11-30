@@ -33,11 +33,16 @@ def holder_label(terminal_id: str) -> str:
     return f"{HOLD_PREFIX}{terminal_id}（交互模式）"
 
 
-def _program(agent: Dict[str, Any], resume_id: str) -> List[str]:
+DRIVERS = ("claude", "codex", "agy")
+
+
+def _program(agent: Dict[str, Any], resume_id: str, new_session_id: str = "") -> List[str]:
     command = agent["command"]
     driver = agent["driver"]
     extra = [str(a) for a in agent.get("interactive_args") or []]
     if driver == "claude":
+        if new_session_id:
+            return [command, *extra, "--session-id", new_session_id]
         return [command, *extra, *(["--resume", resume_id] if resume_id else [])]
     if driver == "codex":
         return [command, *(["resume", resume_id] if resume_id else []), *extra]
@@ -67,23 +72,28 @@ def coding_place(session_id: str, name: str, cfg: TerminalConfig) -> Tuple[Place
         agent = find_agent(config, str(conversation.get("agent") or ""))
     except CodingAgentError as exc:
         raise LocationError(str(exc)) from exc
-    resume_id = str(conversation.get("resume_id") or "")
-    program = _program(agent, resume_id)
+    program = _program(agent, str(conversation.get("resume_id") or ""))
     launch = conversation.get("launch") or {}
-    cwd = str(launch.get("cwd") or "")
-    label = f"{agent.get('name') or agent['driver']}「{name}」"
+    place = place_for(agent, program, str(conversation.get("target") or ""), str(launch.get("cwd") or ""),
+                      launch.get("wsl"), name, cfg)
+    return place, conversation
 
-    if conversation.get("target"):
+
+def place_for(agent: Dict[str, Any], program: List[str], target: str, cwd: str, wsl: Optional[List[str]],
+              name: str, cfg: TerminalConfig, env: Optional[Dict[str, str]] = None) -> Place:
+    """Where to run ``program`` (the tool's interactive command): SSH target, WSL, or this machine."""
+    label = f"{agent.get('name') or agent['driver']}「{name}」"
+    if target:
         from .locations import ssh_place
 
-        place = ssh_place(conversation["target"], cwd, shlex.join(program), cfg)
+        place = ssh_place(target, cwd, shlex.join(program), cfg)
         place.label = f"{place.label} · {label}"
-        return place, conversation
-    if launch.get("wsl"):
-        distro, linux_path = launch["wsl"]
+        return place
+    if wsl:
+        distro, linux_path = wsl
         argv = ["wsl.exe", "-d", distro, "--cd", linux_path, "--exec", "bash", "-lic", shlex.join(program)]
         return Place(kind="project", label=f"WSL · {label}", argv=argv, cwd=str(Path.home()), display_cwd=linux_path,
-                     shell_kind=agent["driver"]), conversation
+                     shell_kind=agent["driver"], env=dict(env or {}))
     directory = cwd or str(Path.home())
     if not Path(directory).is_dir():
         raise LocationError(f"对话当时的目录不在了：{directory}")
@@ -91,10 +101,10 @@ def coding_place(session_id: str, name: str, cfg: TerminalConfig) -> Tuple[Place
         # npm 装的是 claude.cmd / codex.cmd，交给 cmd.exe 找
         argv = ["cmd.exe", "/c", *program]
     else:
-        found = shutil.which(program[0])
+        found = shutil.which(program[0], path=(env or {}).get("PATH") or os.environ.get("PATH"))
         argv = [found, *program[1:]] if found else ["bash", "-lc", shlex.join(program)]
     return Place(kind="project", label=f"本机 · {label}", argv=argv, cwd=directory, display_cwd=directory,
-                 shell_kind=agent["driver"]), conversation
+                 shell_kind=agent["driver"], env=dict(env or {}))
 
 
 def hold(session_id: str, name: str, terminal_id: str) -> None:
@@ -123,13 +133,18 @@ def release_for(info: Dict[str, Any]) -> bool:
     coding = (info.get("meta") or {}).get("coding") or {}
     if not coding.get("name"):
         return False
+    set_terminal(str(coding.get("session_id") or ""), str(coding["name"]), "", only=str(info.get("id") or ""))
     return release(str(coding.get("session_id") or ""), str(coding["name"]), str(info.get("id") or ""))
 
 
 async def sweep_once() -> int:
-    """Release conversations whose terminal has exited or is gone."""
+    """Release conversations whose terminal has exited or is gone; pick up turns left running."""
     from app.projects.coding_agents import get_conversations
 
+    from . import runner
+
+    await runner.adopt_orphans()
+    await _forget_dead_terminals()
     alive: Dict[str, bool] = {}
     if service.is_running():
         try:
@@ -148,6 +163,25 @@ async def sweep_once() -> int:
             if release(str(conversation.get("session_id") or ""), str(conversation.get("name") or ""), terminal_id):
                 released += 1
     return released
+
+
+async def _forget_dead_terminals() -> None:
+    from app.projects.coding_agents import get_conversations
+
+    linked = [c for c in await asyncio.to_thread(get_conversations().all) if c.get("terminal_id")]
+    if not linked:
+        return
+    alive: Dict[str, bool] = {}
+    if service.is_running():
+        try:
+            listing = await service.request("GET", "/sessions")
+        except service.TerminalServiceError:
+            return
+        alive = {s["id"]: not s.get("exited") for s in listing.get("sessions") or []}
+    for conversation in linked:
+        if not alive.get(str(conversation["terminal_id"])):
+            await asyncio.to_thread(set_terminal, str(conversation.get("session_id") or ""),
+                                    str(conversation.get("name") or ""), "")
 
 
 def _held_conversations(store: Any) -> List[Dict[str, Any]]:
@@ -184,3 +218,38 @@ def stop_sweeper() -> None:
     if _sweeper is not None:
         _sweeper.cancel()
         _sweeper = None
+
+
+# --- the conversation's live terminal ----------------------------------------------------------
+
+def is_coding_terminal(info: Dict[str, Any], session_id: str, name: str) -> bool:
+    coding = (info.get("meta") or {}).get("coding") or {}
+    return coding.get("session_id") == session_id and coding.get("name") == name and not info.get("exited")
+
+
+async def live_terminal(session_id: str, name: str) -> Optional[Dict[str, Any]]:
+    """The open terminal this conversation is running in, if any."""
+    if not service.is_running():
+        return None
+    listing = await service.request("GET", "/sessions")
+    for info in listing.get("sessions") or []:
+        if is_coding_terminal(info, session_id, name):
+            return info
+    return None
+
+
+def set_terminal(session_id: str, name: str, terminal_id: str, only: str = "") -> None:
+    """Remember (or with "" forget) which terminal the conversation lives in; ``only``: forget it
+    only if it is that terminal."""
+    from app.projects.coding_agents import get_conversations
+
+    store = get_conversations()
+    conversation = store.get(session_id, name)
+    current = str((conversation or {}).get("terminal_id") or "")
+    if conversation is None or current == terminal_id or (only and current != only):
+        return
+    if terminal_id:
+        conversation["terminal_id"] = terminal_id
+    else:
+        conversation.pop("terminal_id", None)
+    store.save(conversation)

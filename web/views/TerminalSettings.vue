@@ -27,7 +27,19 @@
         </label>
       </AdapterFormSection>
 
-      <AdapterFormSection index="02" title="终端" description="新开终端的大小、滚动历史和数量限制。" :icon="Monitor">
+      <AdapterFormSection index="02" title="编程工具" description="coding_agent 调用的 Claude Code、Codex、agy 怎么跑。" :icon="Bot">
+        <label class="fts-switch fts-wide">
+          <span><b>优先在交互终端里跑</b><small>开着时每一轮都敲进工具自己的界面（终端一直开着，下一轮接着用），中途的权限确认、选项 agent 能回答，你也能在“终端”页看着或接管；关掉则照旧用非交互模式在后台跑（claude -p、codex exec），更省但中途不能确认。通用驱动（plain）的工具总是后台跑。</small></span>
+          <input v-model="cfg.coding_interactive" type="checkbox" @change="touch" />
+        </label>
+        <label>
+          <span>一轮做完的判定（秒）</span>
+          <input v-model.number="cfg.coding_settle_seconds" type="number" :min="range('coding_settle_seconds')[0]" :max="range('coding_settle_seconds')[1]" :disabled="!cfg.coding_interactive" @input="touch" />
+          <small>{{ desc('coding_settle_seconds') }}（{{ range('coding_settle_seconds')[0] }}~{{ range('coding_settle_seconds')[1] }}）</small>
+        </label>
+      </AdapterFormSection>
+
+      <AdapterFormSection index="03" title="终端" description="新开终端的大小、滚动历史和数量限制。" :icon="Monitor">
         <label v-for="f in numberFields" :key="f.key">
           <span>{{ f.label }}</span>
           <input v-model.number="cfg[f.key]" type="number" :min="range(f.key)[0]" :max="range(f.key)[1]" @input="touch" />
@@ -35,7 +47,7 @@
         </label>
       </AdapterFormSection>
 
-      <AdapterFormSection index="03" title="Shell" description="不指定程序时开的 shell；参数用空格分开。" :icon="TerminalIcon">
+      <AdapterFormSection index="04" title="Shell" description="不指定程序时开的 shell；参数用空格分开。" :icon="TerminalIcon">
         <label class="fts-switch fts-wide">
           <span><b>装提示符钩子</b><small>{{ desc('shell_integration') }}。bash、zsh、PowerShell 支持；关掉后靠识别提示符判断命令结束，没有退出码。</small></span>
           <input v-model="cfg.shell_integration" type="checkbox" @change="touch" />
@@ -54,7 +66,7 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Loader2, Monitor, RefreshCw, RotateCcw, Save, ShieldCheck, SquareTerminal, Terminal as TerminalIcon } from 'lucide-vue-next'
+import { Bot, Loader2, Monitor, RefreshCw, RotateCcw, Save, ShieldCheck, SquareTerminal, Terminal as TerminalIcon } from 'lucide-vue-next'
 import { AdapterFormSection, PREFIX, errorText, host } from '../host'
 
 defineProps<{ currentFile?: string }>()
