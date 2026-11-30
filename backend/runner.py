@@ -32,7 +32,12 @@ NAME = "terminal"
 # Claude Code / Codex 干活时底部有这行；问确认时是 "Esc to cancel"，不算在忙
 BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
 # 第一次在某个目录里启动时问要不要信任它
-TRUST = re.compile(r"do you trust the files|trust this folder|project you created or one you trust", re.IGNORECASE)
+TRUST = re.compile(r"do you trust the (files|contents)|trust this folder|project you created or one you trust", re.IGNORECASE)
+# 选中的那一项（"> Yes, I trust this folder"、"❯ 1. Yes, proceed"）
+TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.MULTILINE)
+# 这些工具的信任问题只是“能不能读写这个目录”，开终端前已经审批过；
+# Codex 的同一个问题还决定之后要不要逐条审批，不替它答
+AUTO_TRUST_DRIVERS = ("claude", "agy")
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
 READY_TIMEOUT_MS = 45_000
 OUTPUT_HISTORY_CAP = 3000
@@ -161,23 +166,41 @@ async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
             raise RunnerUnavailable(str(exc)) from exc
         raise
     logger.info("[终端] 编程对话「%s」在终端 %s 里打开：%s", turn.name, info["id"], describe_argv(place.argv))
-    # 等界面起来：启动慢、一直有动画，只剩局部在动也算起来了
-    screen = await service.request("POST", f"/sessions/{info['id']}/wait", timeout=60, json={
-        "idle_ms": 2500, "timeout_ms": READY_TIMEOUT_MS})
+    screen = await _ready(info["id"])
     if screen.get("exited"):
         text = "\n".join(line for line in screen.get("lines") or [] if line.strip())[-1500:]
         raise LocationError(f"{place.label} 启动后马上退出了（退出码 {screen.get('exit_code')}）：\n{text}")
     text = "\n".join(screen.get("lines") or [])
     if TRUST.search(text):
-        if agent["driver"] != "claude":
+        if agent["driver"] not in AUTO_TRUST_DRIVERS or not TRUST_YES.search(text):
             raise LocationError(f"{place.label} 启动时在问要不要信任这个目录，没有替你回答。终端 {info['id']} 开着："
                                 f"用 terminal read/send 看清楚再回答，然后再 coding_agent send。\n画面：\n{text.strip()[-1500:]}")
-        # Claude Code 第一次进一个目录先问信任（默认选项是“是”）；非交互模式本来就不问
-        await service.request("POST", f"/sessions/{info['id']}/input", json={
-            "items": [{"key": "Enter"}],
-            "wait": {"idle_ms": 2500, "timeout_ms": READY_TIMEOUT_MS}})
-        logger.info("[终端] 终端 %s：替 Claude Code 确认信任工作目录 %s", info["id"], place.display_cwd)
+        # 第一次进一个目录先问信任（选中的是“是”）；非交互模式本来就不问
+        await service.request("POST", f"/sessions/{info['id']}/input", json={"items": [{"key": "Enter"}]})
+        await _ready(info["id"])
+        logger.info("[终端] 终端 %s：替 %s 确认信任工作目录 %s", info["id"], agent["driver"], place.display_cwd)
     return info, resume_id
+
+
+async def _ready(terminal_id: str) -> Dict[str, Any]:
+    """Wait until the interface is up: something is on screen, then it has been still a moment.
+
+    Windows 上 node 写的工具启动要好几秒，期间屏幕是空的；只等“画面不变”会在空屏上就以为起来了，
+    提示词敲进随后弹出的对话框里。启动后一直有动画的，只剩局部在动也算起来了。
+    """
+    deadline = time.monotonic() + READY_TIMEOUT_MS / 1000
+    while True:
+        screen = await service.request("GET", f"/sessions/{terminal_id}/screen")
+        if screen.get("exited") or any(line.strip() for line in screen.get("lines") or []):
+            break
+        if time.monotonic() > deadline:
+            return screen
+        await asyncio.sleep(0.5)
+    if screen.get("exited"):
+        return screen
+    left = max(3000, int((deadline - time.monotonic()) * 1000))
+    return await service.request("POST", f"/sessions/{terminal_id}/wait", timeout=left / 1000 + 15,
+                                 json={"idle_ms": 2500, "timeout_ms": left})
 
 
 def _anchor(screen: Dict[str, Any]) -> int:

@@ -467,9 +467,11 @@ def test_coding_conversation_in_terminal(foxterm, project, conversations):
 runner_mod = sys.modules[f"{pkg.__name__}.backend.runner"]
 
 FAKE_TUI = r'''#!/bin/bash
+sleep 3  # 像 Windows 上的 node 工具：启动的头几秒屏幕是空的
 echo "FAKE-TUI args: $*"
 if [ ! -f .trusted ]; then
-  read -p 'Do you trust the files in this folder? 1. Yes, proceed ' ans
+  printf 'Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n'
+  read -s ans
   touch .trusted; clear
 fi
 while true; do
