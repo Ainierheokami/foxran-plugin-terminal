@@ -37,19 +37,26 @@ export async function wsToken(): Promise<string> {
   return token
 }
 
-/** ws(s)://host of the API (the WebUI can point at another backend via api_base_url). */
+/**
+ * ws(s)://host of the API, computed the way the WebUI computes it for its own chat socket
+ * (services/api.ts getApiOrigin): the saved API address may lack a scheme or be relative.
+ * Anything that does not yield a host falls back to this page's host: an empty host turned
+ * ``wss:///api/...`` into a connection to a machine called "api".
+ */
 export function wsOrigin(): string {
-  const raw = (localStorage.getItem('api_base_url') || '').trim()
-  if (raw) {
-    try {
-      const url = new URL(raw)
-      const secure = url.protocol === 'https:' || location.protocol === 'https:'
-      return `${secure ? 'wss' : 'ws'}://${url.host}`
-    } catch {
-      // fall back to this page's host
-    }
+  const pageSecure = location.protocol === 'https:'
+  const fallback = `${pageSecure ? 'wss' : 'ws'}://${location.host}`
+  let raw = (localStorage.getItem('api_base_url') || '').trim()
+  if (!raw || raw.startsWith('/')) return fallback
+  if (!/^https?:\/\//i.test(raw)) raw = `${pageSecure ? 'https' : 'http'}://${raw}`
+  try {
+    const url = new URL(raw)
+    if (!url.host) return fallback
+    const secure = url.protocol === 'https:' || pageSecure
+    return `${secure ? 'wss' : 'ws'}://${url.host}`
+  } catch {
+    return fallback
   }
-  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
 }
 
 export function wsProtocol(token: string): string {

@@ -1,0 +1,4 @@
+# 构建产物和二进制原样保存：Windows 上的 git 不要改换行
+index.umd.js -text
+bin/** binary
+*.sh text eol=lf
