@@ -41,7 +41,12 @@ def main() -> None:
         sys.exit(f"缺少 {data / 'token'}：插件启用时会生成，先在插件市场里启用一次")
     program = str(binary())
     if os.name == "nt":
-        sys.exit(subprocess.call([program, *args], env=env))
+        # 宿主让托管服务脱离控制台启动，这个脚本没有控制台；不加 CREATE_NO_WINDOW 的话
+        # Windows 会给 foxterm（控制台程序）新开一个可见的空白窗口。输出照旧写进宿主给的日志。
+        sys.exit(subprocess.call(
+            [program, *args], env=env, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        ))
     os.execve(program, [program, *args], env)
 
 
