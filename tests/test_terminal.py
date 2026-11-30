@@ -415,6 +415,7 @@ def test_interactive_program_per_driver():
     claude = {"name": "c", "driver": "claude", "command": "claude", "interactive_args": ["--permission-mode", "default"]}
     assert program(claude, "id1") == ["claude", "--permission-mode", "default", "--resume", "id1"]
     assert program(claude, "") == ["claude", "--permission-mode", "default"]
+    assert program(claude, "", "new-uuid") == ["claude", "--permission-mode", "default", "--session-id", "new-uuid"]
     assert program({"driver": "codex", "command": "codex"}, "id2") == ["codex", "resume", "id2"]
     assert program({"driver": "agy", "command": "agy"}, "id3") == ["agy", "--conversation", "id3"]
     with pytest.raises(locations_mod.LocationError, match="plain"):
@@ -467,6 +468,10 @@ runner_mod = sys.modules[f"{pkg.__name__}.backend.runner"]
 
 FAKE_TUI = r'''#!/bin/bash
 echo "FAKE-TUI args: $*"
+if [ ! -f .trusted ]; then
+  read -p 'Do you trust the files in this folder? 1. Yes, proceed ' ans
+  touch .trusted; clear
+fi
 while true; do
   read -p '> ' line || exit 0
   line=${line//$'\e'/}  # 真的工具自己处理 Esc；这里丢掉被打断时按的 Esc
@@ -516,8 +521,7 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
             job, text = await finished(first)
             assert job["state"] == "succeeded" and "* done: make it blue" in text, text
             assert text.startswith("> make it blue"), "only this turn, from the input line on"
-            screen = await service_mod.request("GET", f"/sessions/{terminal_id}/screen")
-            assert "FAKE-TUI args: --resume abc-123" in screen["lines"][0]
+            assert (work / ".trusted").exists(), "Claude Code's trust question is answered for it"
             assert conversations.get("webui:c1", "fix-bug")["terminal_id"] == terminal_id
 
             second, again = await turn("now green")

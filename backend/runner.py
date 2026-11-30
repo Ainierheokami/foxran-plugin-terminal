@@ -31,7 +31,9 @@ logger = setup_logger(__name__)
 NAME = "terminal"
 # Claude Code / Codex 干活时底部有这行；问确认时是 "Esc to cancel"，不算在忙
 BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
-STUCK_SECONDS = 180          # 一直显示在忙、画面却不动：当作停下
+# 第一次在某个目录里启动时问要不要信任它
+TRUST = re.compile(r"do you trust the files|trust this folder|project you created or one you trust", re.IGNORECASE)
+STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
 READY_TIMEOUT_MS = 45_000
 OUTPUT_HISTORY_CAP = 3000
 
@@ -165,6 +167,16 @@ async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
     if screen.get("exited"):
         text = "\n".join(line for line in screen.get("lines") or [] if line.strip())[-1500:]
         raise LocationError(f"{place.label} 启动后马上退出了（退出码 {screen.get('exit_code')}）：\n{text}")
+    text = "\n".join(screen.get("lines") or [])
+    if TRUST.search(text):
+        if agent["driver"] != "claude":
+            raise LocationError(f"{place.label} 启动时在问要不要信任这个目录，没有替你回答。终端 {info['id']} 开着："
+                                f"用 terminal read/send 看清楚再回答，然后再 coding_agent send。\n画面：\n{text.strip()[-1500:]}")
+        # Claude Code 第一次进一个目录先问信任（默认选项是“是”）；非交互模式本来就不问
+        await service.request("POST", f"/sessions/{info['id']}/input", json={
+            "items": [{"key": "Enter"}],
+            "wait": {"idle_ms": 2500, "timeout_ms": READY_TIMEOUT_MS}})
+        logger.info("[终端] 终端 %s：替 Claude Code 确认信任工作目录 %s", info["id"], place.display_cwd)
     return info, resume_id
 
 
