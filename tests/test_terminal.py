@@ -338,7 +338,19 @@ def test_open_without_project_uses_session_scratch(foxterm, monkeypatch, tmp_pat
     assert "本机临时目录" in opened.data
     assert str((session_dir / "scratch").resolve()) in opened.data
     assert (session_dir / "scratch" / ".git").is_dir()
-    _run(tool, ctx, action="close", id=opened.metadata["terminal_id"])
+    shell = _run(tool, ctx, action="open")
+    assert shell.success, shell.error
+
+    # deleting the session ends its terminals first; other sessions' terminals stay
+    other_ctx = SimpleNamespace(session_id="webui:s10", platform="webui")
+    other = _run(tool, other_ctx, action="open", command="sleep 60")
+    assert other.success, other.error
+    service_mod._client = None
+    asyncio.run(tools_mod.close_session_terminals("webui:s9"))
+    left = {s["id"] for s in _call("GET", "/sessions")["sessions"]}
+    assert opened.metadata["terminal_id"] not in left and shell.metadata["terminal_id"] not in left
+    assert other.metadata["terminal_id"] in left
+    _run(tool, other_ctx, action="close", id=other.metadata["terminal_id"])
 
 
 @live

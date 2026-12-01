@@ -304,6 +304,29 @@ async def prepare_shell(info: Dict[str, Any], screen: Dict[str, Any], shell_prog
     return info, after
 
 
+# --- session deleted ------------------------------------------------------------------------------
+
+async def close_session_terminals(session_id: str) -> None:
+    """The session is being deleted: end its terminals first, so none keeps its directory open
+    (on Windows a shell sitting in the sandbox makes deleting it fail halfway)."""
+    if not service.is_running():
+        return
+    listing = await service.request("GET", "/sessions")
+    from . import coding
+
+    for info in listing.get("sessions") or []:
+        if (info.get("meta") or {}).get("session_id") != session_id:
+            continue
+        try:
+            await service.request("DELETE", f"/sessions/{info['id']}")
+        except service.TerminalServiceError as exc:
+            if exc.status != 404:
+                raise
+        _last_seen.pop(info["id"], None)
+        coding.release_for(info)
+        logger.info("[终端] 会话 %s 被删除，关闭终端 %s", session_id, info["id"])
+
+
 # --- the tool -------------------------------------------------------------------------------------
 
 class TerminalTool(BaseTool):
