@@ -4,7 +4,7 @@ Foxran Agent 工具插件：真实的交互终端。伪终端（Windows 用 ConP
 
 - **agent** 用 `terminal` 工具开终端、敲字和按键、读屏、等输出停下或等某段文字出现。
 - **操作员** 在 WebUI 侧栏的“终端”页实时看画面（xterm.js），点“接管”后键盘归自己，agent 暂时不能输入；也可以自己开终端。
-- **位置**：会话绑定的宿主机项目（Windows 原生、Linux、WSL）和 `projects.yaml` 里的 SSH 目标；操作员还能在本机开。
+- **位置**：会话绑定的宿主机项目（Windows 原生、Linux、WSL）和 `projects.yaml` 里的 SSH 目标；没绑项目的会话开在本会话的沙盒容器里（`docker exec`，和 `run_command` 同一个容器，目录 `/workspace`）；操作员还能在本机开。
 
 ## 工具
 
@@ -12,7 +12,7 @@ Foxran Agent 工具插件：真实的交互终端。伪终端（Windows 用 ConP
 
 | action | 用途 |
 |---|---|
-| `open` | 开终端：`target` 填 SSH 目标名，不填在项目目录；`command` 直接跑某个程序，不填开 shell；`cwd`、`name`、`cols`/`rows` 可选。返回终端 id 和第一屏。 |
+| `open` | 开终端：`target` 填 SSH 目标名，不填在项目目录（没绑项目时进沙盒容器）；`command` 直接跑某个程序，不填开 shell；`cwd`、`name`、`cols`/`rows` 可选。返回终端 id 和第一屏。 |
 | `send` | `text` 原样敲进去（换行=回车），`keys` 依次按键：`Enter`、`Tab`、`Esc`、`Up`、`PageDown`、`F5`、`C-c`、`M-x`、`S-Tab`、`C-Left`、单个字符等。默认发完等画面停下（`idle_ms`，默认 1.5 秒）再返回；`wait_for` 改成等某段文字（正则，`^` `$` 按行）新出现。`paste=true` 按粘贴方式送多行文字。 |
 | `read` | 读当前画面；`history` 另外给出上方多少行滚动历史。 |
 | `wait` | 不输入，只等（画面停下 / `wait_for` / 程序退出 / 超时）。 |
@@ -54,7 +54,8 @@ Foxran Agent 工具插件：真实的交互终端。伪终端（Windows 用 ConP
 
 ## 权限与审批
 
-- 只有超管能用（和 `run_command` / SSH 目标一样）；子代理不能用 SSH 目标。
+- 宿主机项目和 SSH 目标只有超管能用（和 `run_command` / SSH 目标一样）；子代理不能用 SSH 目标。没绑项目时终端在沙盒容器里，权限和沙盒里的 `run_command` 一样。
+- 沙盒终端关掉后，`docker exec` 在容器里启动的进程不会自己结束：每个终端带 `FOXTERM_TAG` 进容器，关闭时和每 20 秒巡查时把已关终端留下的进程杀掉，免得撑满容器的进程数上限。
 - 审批跟着会话（项目）或 SSH 目标自己的审批模式走：
   - 完全访问：从不问。
   - 自动：**开终端时问一次**（可以选“本会话允许”），之后的输入不再逐条问——终端里本来就能执行任意命令，操作员能在“终端”页实时看、随时接管或关闭。

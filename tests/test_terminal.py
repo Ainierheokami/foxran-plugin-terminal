@@ -313,11 +313,33 @@ def test_program_and_limits(foxterm, project):
     assert "程序已退出" in gone.data
 
 
+def test_sandbox_dirs_and_argv():
+    sandbox_mod = importlib.import_module(f"{pkg.__name__}.backend.sandbox")
+    assert sandbox_mod.container_dir("") == "/workspace"
+    assert sandbox_mod.container_dir("repo/src") == "/workspace/repo/src"
+    assert sandbox_mod.container_dir("/session/repo") == "/workspace/repo"
+    assert sandbox_mod.container_dir("/tmp") == "/tmp"
+    argv = sandbox_mod.exec_argv("docker", "c1", "t1", "/workspace", "")
+    assert argv[:3] == ["docker", "exec", "-it"] and "FOXTERM_TAG=t1" in argv and argv[-3:] == ["c1", "bash", "-l"]
+    assert sandbox_mod.exec_argv("docker", "c1", "t1", "/workspace", "make test")[-3:] == ["bash", "-lc", "make test"]
+
+
 @live
-def test_open_without_project_uses_session_scratch(foxterm, monkeypatch, tmp_path):
+def test_open_without_project_runs_in_the_sandbox(foxterm, monkeypatch, tmp_path):
+    """No project: docker exec into the session's container (a fake docker runs bash here)."""
     from app.projects import workspace as workspace_mod
 
+    sandbox_mod = importlib.import_module(f"{pkg.__name__}.backend.sandbox")
     session_dir = tmp_path / "sess"
+    session_dir.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "docker"
+    # 跳过 exec 的参数和容器 id，剩下的照跑；-w 换成会话目录
+    fake.write_text("#!/bin/bash\nshift\nwhile [ \"${1#-}\" != \"$1\" ]; do case $1 in -w|-e) shift 2;; *) shift;; esac; done\n"
+                    f"shift\ncd {session_dir}\nexec \"$@\"\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
 
     def no_project(session_ctx):
         return workspace_mod.Workspace(session_id=str(session_ctx.session_id), root=session_dir.resolve(),
@@ -325,31 +347,50 @@ def test_open_without_project_uses_session_scratch(foxterm, monkeypatch, tmp_pat
 
     monkeypatch.setattr(workspace_mod, "workspace_for", no_project)
     monkeypatch.setattr(workspace_mod, "resolve_workspace", lambda sid: no_project(SimpleNamespace(session_id=sid)))
-    tool = tools_mod.TerminalTool()
-    stranger = SimpleNamespace(session_id="qq:g1", platform="qq", session_notes={})
-    refused = _run(tool, stranger, action="open")
-    assert not refused.success and "超管" in refused.error
-    outside = _run(tool, SimpleNamespace(session_id="webui:s9", platform="webui"), action="open", cwd="../..")
-    assert not outside.success and "临时目录" in outside.error
+    from app.utils import docker_manager as dm_mod
 
-    ctx = SimpleNamespace(session_id="webui:s9", platform="webui")
-    opened = _run(tool, ctx, action="open", command="pwd")
+    containers = []
+
+    class FakeManager:
+        async def create_session_container(self, key, workspace):
+            containers.append(key)
+            return SimpleNamespace(id="cid123")
+
+    async def fake_get():
+        return FakeManager()
+
+    monkeypatch.setattr(dm_mod, "get_docker_manager", fake_get)
+    reaped = []
+    monkeypatch.setattr(sandbox_mod, "_exec_reap", lambda cid, live: reaped.append((cid, set(live))) or True)
+
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="qq:g9", platform="qq", session_notes={})  # 不需要超管：和 run_command 一样
+    opened = _run(tool, ctx, action="open", name="沙盒")
     assert opened.success, opened.error
-    assert "本机临时目录" in opened.data
-    assert str((session_dir / "scratch").resolve()) in opened.data
-    assert (session_dir / "scratch" / ".git").is_dir()
-    shell = _run(tool, ctx, action="open")
-    assert shell.success, shell.error
+    assert containers == ["qq:g9"] and "沙盒" in opened.data
+    meta = _call("GET", f"/sessions/{opened.metadata['terminal_id']}")["meta"]
+    assert meta["kind"] == "sandbox" and meta["container"] == "cid123" and meta["tag"]
+    sent = _run(tool, ctx, action="send", id=opened.metadata["terminal_id"], text="echo $((6*7)) > out.txt; cat out.txt\n")
+    assert "42" in sent.data and (session_dir / "out.txt").read_text().strip() == "42"
+
+    second = _run(tool, ctx, action="open", command="sleep 60")
+    assert second.success, second.error
+    closed = _run(tool, ctx, action="close", id=opened.metadata["terminal_id"])
+    assert closed.success
+    # 关掉后清理容器里的残留，只保留还开着的那个终端的标记
+    second_tag = _call("GET", f"/sessions/{second.metadata['terminal_id']}")["meta"]["tag"]
+    assert reaped[-1] == ("cid123", {second_tag})
 
     # deleting the session ends its terminals first; other sessions' terminals stay
-    other_ctx = SimpleNamespace(session_id="webui:s10", platform="webui")
+    other_ctx = SimpleNamespace(session_id="qq:g10", platform="qq", session_notes={})
     other = _run(tool, other_ctx, action="open", command="sleep 60")
     assert other.success, other.error
     service_mod._client = None
-    asyncio.run(tools_mod.close_session_terminals("webui:s9"))
+    asyncio.run(tools_mod.close_session_terminals("qq:g9"))
     left = {s["id"] for s in _call("GET", "/sessions")["sessions"]}
-    assert opened.metadata["terminal_id"] not in left and shell.metadata["terminal_id"] not in left
-    assert other.metadata["terminal_id"] in left
+    assert second.metadata["terminal_id"] not in left and other.metadata["terminal_id"] in left
+    other_tag = _call("GET", f"/sessions/{other.metadata['terminal_id']}")["meta"]["tag"]
+    assert reaped[-1] == ("cid123", {other_tag})
     _run(tool, other_ctx, action="close", id=other.metadata["terminal_id"])
 
 

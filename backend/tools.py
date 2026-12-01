@@ -18,7 +18,7 @@ from app.tools.base import BaseTool, ToolInputSchema, ToolResult
 
 from . import service, shell
 from .config import TerminalConfig, load_config
-from .locations import LocationError, describe_argv, project_place, scratch_place, ssh_place
+from .locations import LocationError, describe_argv, project_place, ssh_place
 
 logger = setup_logger(__name__)
 
@@ -220,17 +220,6 @@ def _held(info: Dict[str, Any]) -> str:
     return f"操作员（{held_by}）正在接管终端 {info.get('id')}，现在不能输入。可以 read 看画面；等对方放开，或跟用户说明。" if held_by else ""
 
 
-def _scratch_access(session_ctx: Any) -> Optional[str]:
-    """Error text when this caller may not open a shell on the host without a project."""
-    if getattr(session_ctx, "is_subagent", False):
-        return "子代理不能在没绑定项目的会话里开终端。"
-    from app.projects.access import is_superadmin, refuse
-
-    if not is_superadmin(session_ctx):
-        return refuse(session_ctx, "只有超管可以让我在宿主机上开终端。")
-    return None
-
-
 # --- approval ------------------------------------------------------------------------------------
 
 def _mode(session_ctx: Any, place_kind: str, info_meta: Dict[str, Any]) -> str:
@@ -307,8 +296,8 @@ async def prepare_shell(info: Dict[str, Any], screen: Dict[str, Any], shell_prog
 # --- session deleted ------------------------------------------------------------------------------
 
 async def close_session_terminals(session_id: str) -> None:
-    """The session is being deleted: end its terminals first, so none keeps its directory open
-    (on Windows a shell sitting in the sandbox makes deleting it fail halfway)."""
+    """The session is being deleted: end its terminals first, so none keeps a directory open
+    or leaves processes in its sandbox container."""
     if not service.is_running():
         return
     listing = await service.request("GET", "/sessions")
@@ -325,6 +314,16 @@ async def close_session_terminals(session_id: str) -> None:
         _last_seen.pop(info["id"], None)
         coding.release_for(info)
         logger.info("[终端] 会话 %s 被删除，关闭终端 %s", session_id, info["id"])
+    await _reap_quietly()
+
+
+async def _reap_quietly() -> None:
+    from .sandbox import reap
+
+    try:
+        await reap()
+    except Exception as exc:
+        logger.warning("[终端] 清理沙盒里关掉的终端留下的进程失败: %s", exc)
 
 
 # --- the tool -------------------------------------------------------------------------------------
@@ -333,7 +332,7 @@ class TerminalTool(BaseTool):
     name: str = "terminal"
     description: str = (
         "真实的交互终端（伪终端 + 完整终端模拟），能跑 shell、需要输入确认的命令和全屏程序（vim、htop、less、Claude Code 的界面等）。"
-        "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端（没绑项目时开在宿主机上本会话的临时目录，产物在 /session/scratch/ 下），返回 id；open coding=<对话名> 把 coding_agent 的编程对话切到终端里交互地接着做；"
+        "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端（没绑项目时开在本会话的沙盒容器里，和 run_command 同一个环境，目录 /workspace），返回 id；open coding=<对话名> 把 coding_agent 的编程对话切到终端里交互地接着做；"
         "send 敲文字和按键，默认等画面停下后返回屏幕；"
         "wait_for 可以等某段文字出现；read 读屏（history 看滚动历史）；用完 close。"
         "一次性的命令仍用 run_command（更省）；要交互、要看界面、要持续操作一个程序时才用终端。"
@@ -389,13 +388,11 @@ class TerminalTool(BaseTool):
             if workspace.is_project:
                 place = project_place(workspace, args.cwd, args.command, cfg)
             else:
-                from app.tools.core.background_jobs import scratch_enabled
+                from .sandbox import sandbox_place
 
-                if not scratch_enabled():
-                    return _fail(kwargs, "这个会话没有绑定宿主机项目：用 target 指定 SSH 目标，或先绑定项目。")
-                if (error := _scratch_access(session_ctx)) is not None:
-                    return _fail(kwargs, error)
-                place = scratch_place(workspace, args.cwd, args.command, cfg)
+                if status_callback:
+                    await status_callback("running", "正在准备本会话的沙盒容器")
+                place = await sandbox_place(workspace, args.cwd, args.command, cfg)
 
         if status_callback and not service.is_running():
             await status_callback("running", "正在启动终端服务（第一次要准备运行环境，可能要一两分钟）")
@@ -422,6 +419,7 @@ class TerminalTool(BaseTool):
             "shell": place.shell_kind if not args.command else args.command.split()[0],
             "command": args.command,
             "cwd": place.display_cwd,
+            **place.extra,
         }
         if status_callback:
             await status_callback("running", f"正在{place.label}打开终端")
@@ -614,6 +612,8 @@ class TerminalTool(BaseTool):
             return _fail(kwargs, held)
         await service.request("DELETE", f"/sessions/{args.id}")
         _last_seen.pop(args.id, None)
+        if (info.get("meta") or {}).get("kind") == "sandbox":
+            await _reap_quietly()
         from . import coding
 
         released = coding.release_for(info)

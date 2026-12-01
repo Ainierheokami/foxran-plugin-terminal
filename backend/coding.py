@@ -209,6 +209,12 @@ def start_sweeper() -> None:
                 await sweep_once()
             except Exception:
                 logger.debug("检查终端占用的编程对话失败", exc_info=True)
+            try:
+                from .sandbox import reap
+
+                await reap()
+            except Exception:
+                logger.debug("清理沙盒里关掉的终端留下的进程失败", exc_info=True)
 
     _sweeper = asyncio.create_task(loop())
 
