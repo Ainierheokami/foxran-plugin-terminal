@@ -5,6 +5,7 @@
 - Host project on Linux: the configured unix shell in the project directory.
 - Host project inside WSL: ``wsl.exe -d <distro> --cd <dir> --exec bash -l``.
 - Host project on Windows: PowerShell (configurable) in the project directory.
+- Session without a project (superadmin only): the host, in the session's scratch directory.
 - Operator only (WebUI): the host machine itself, in the user's home directory.
 """
 
@@ -90,6 +91,31 @@ def project_place(workspace: Any, cwd: str, command: str, cfg: TerminalConfig) -
         kind = "bash"
     return Place(kind="project", label=label, argv=argv, cwd=str(directory), shell_kind=kind,
                  workspace=workspace, display_cwd=str(directory), shell_program="" if command else argv[0])
+
+
+def scratch_place(workspace: Any, cwd: str, command: str, cfg: TerminalConfig) -> Place:
+    """A session without a project: the host machine, in the session's scratch directory (as coding_agent does)."""
+    from app.tools.core.background_jobs import SCRATCH_DIR, prepare_scratch
+
+    root = prepare_scratch(Path(workspace.session_dir) / SCRATCH_DIR).resolve()
+    directory = root
+    text = cwd.strip().replace("\\", "/")
+    prefix = f"/session/{SCRATCH_DIR}"
+    if text == prefix or text.startswith(prefix + "/"):
+        text = text[len(prefix):].lstrip("/") or "."
+    if text:
+        directory = Path(text).resolve() if Path(text).is_absolute() else (root / text).resolve()
+        if directory != root and root not in directory.parents:
+            raise LocationError(f"没绑定项目时只能在本会话的临时目录里开终端：{cwd} 不在里面。")
+    if not directory.is_dir():
+        raise LocationError(f"目录不存在：{cwd}")
+    place = host_place(str(directory), command, cfg)
+    place.kind = "scratch"
+    place.label = "本机临时目录"
+    place.workspace = workspace
+    # git 找仓库时停在会话目录这一层，碰不到 foxran 自己的仓库
+    place.env = {"GIT_CEILING_DIRECTORIES": str(root.parent)}
+    return place
 
 
 def host_place(cwd: str, command: str, cfg: TerminalConfig) -> Place:

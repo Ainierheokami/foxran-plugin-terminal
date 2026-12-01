@@ -314,6 +314,34 @@ def test_program_and_limits(foxterm, project):
 
 
 @live
+def test_open_without_project_uses_session_scratch(foxterm, monkeypatch, tmp_path):
+    from app.projects import workspace as workspace_mod
+
+    session_dir = tmp_path / "sess"
+
+    def no_project(session_ctx):
+        return workspace_mod.Workspace(session_id=str(session_ctx.session_id), root=session_dir.resolve(),
+                                       session_dir=session_dir, project=None)
+
+    monkeypatch.setattr(workspace_mod, "workspace_for", no_project)
+    monkeypatch.setattr(workspace_mod, "resolve_workspace", lambda sid: no_project(SimpleNamespace(session_id=sid)))
+    tool = tools_mod.TerminalTool()
+    stranger = SimpleNamespace(session_id="qq:g1", platform="qq", session_notes={})
+    refused = _run(tool, stranger, action="open")
+    assert not refused.success and "超管" in refused.error
+    outside = _run(tool, SimpleNamespace(session_id="webui:s9", platform="webui"), action="open", cwd="../..")
+    assert not outside.success and "临时目录" in outside.error
+
+    ctx = SimpleNamespace(session_id="webui:s9", platform="webui")
+    opened = _run(tool, ctx, action="open", command="pwd")
+    assert opened.success, opened.error
+    assert "本机临时目录" in opened.data
+    assert str((session_dir / "scratch").resolve()) in opened.data
+    assert (session_dir / "scratch" / ".git").is_dir()
+    _run(tool, ctx, action="close", id=opened.metadata["terminal_id"])
+
+
+@live
 def test_live_view_relay(foxterm, monkeypatch):
     import base64
     import json as jsonlib
