@@ -562,6 +562,7 @@ while true; do
   line=${line//$'\e'/}  # 真的工具自己处理 Esc；这里丢掉被打断时按的 Esc
   [ "$line" = "quit" ] && exit 3
   n=3; [ "$line" = "slow" ] && n=25
+  [ "$line" = "later" ] && (sleep 7; printf '\r\033[K* carried on by itself\n> ') &
   for i in $(seq $n); do printf '\r* working %s (esc to interrupt)' "$i"; sleep 0.4; done
   printf '\r\033[K'
   echo "* done: $line"
@@ -617,6 +618,15 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
             assert again["meta"]["terminal_id"] == terminal_id, "the next turn reuses the open interface"
             job, text = await finished(second)
             assert "* done: now green" in text and "make it blue" not in text, text
+
+            later, _ = await turn("later")
+            job, text = await finished(later)
+            assert "carried on" not in text
+            for _ in range(60):
+                if await runner_mod.follow_up():
+                    break
+                await asyncio.sleep(0.5)
+            assert "* carried on by itself" in jobs.read(later, 0, True)[0]
 
             slow, _ = await turn("slow")
             await asyncio.sleep(1.5)
@@ -679,39 +689,73 @@ def test_busy_from_the_screen_or_the_title():
     assert not busy({"lines": [], "title": "✳ Claude Code"}) and not busy({"lines": None, "title": None})
 
 
-AGY_IDLE = "? for shortcuts                    auto · Gemini Hydrogen · medium"
+AGY_IDLE = "? for shortcuts          auto · Gemini Hydrogen · medium"
+RULE = "─" * 40
+REAL_SLEEP = asyncio.sleep
 
 
-def test_a_command_in_the_tools_own_background_is_not_the_end_of_the_turn(monkeypatch):
-    """2026-12-21: agy put a download in its background, the turn was called done, its final report was never seen."""
-    waiting = {"reason": "idle", "lines": ["  待下载完成后继续", ">", AGY_IDLE + " · 1 task(s) · /tasks"]}
-    working = {"reason": "idle", "lines": ["⡿  Updating config", "esc to cancel     auto · medium"]}
-    done = {"reason": "idle", "lines": ["  说明：状态栏的 · 1 task(s) · /tasks 没了", ">", AGY_IDLE]}
-    assert runner_mod._own_tasks(waiting) and not runner_mod._own_tasks(done) and not runner_mod._own_tasks({"lines": None})
+def test_new_part_ignores_rewrapping_the_input_box_and_the_status_bar():
+    new = runner_mod._new_part
+    old = "> 装服务端\n● Ran 4 commands (wsl.exe -d Ubuntu...)\n  正在下载 minecraft-\n  server 核心，完成后继续。\n" + f"{RULE}\n>\n{RULE}\n{AGY_IDLE} · 1 task(s)"
+    rewrapped = "> 装服务端\n● Ran 5 commands (wsl.exe -d Ubuntu --cd /x...)\n  正在下载 minecraft-server\n  核心，完成后继续。\n" + f"{RULE}\n> 操作员打了一半的字\n{RULE}\n{AGY_IDLE}"
+    assert new(old, rewrapped) == "" == new(old, old) == new(old, "")
+    more = rewrapped.replace("完成后继续。\n", "完成后继续。\n\n● Ran 6 commands (a...)\n\n  装好了，服务已启动。\n")
+    assert new(old, more).startswith("  装好了，服务已启动。")
 
-    def run(screens, limit=1800):
-        seen, ended, real_sleep = [], [], asyncio.sleep
 
-        async def fake_request(method, path, **kw):
-            seen.append(path)
-            return screens[min(len(seen), len(screens)) - 1]
+def test_what_a_tool_does_after_its_turn_is_reported_once(monkeypatch, tmp_path):
+    """2026-12-21: agy put a download in its background, the turn ended, and nobody heard its final report."""
+    from app.projects import background as bg
 
-        async def fake_finish(job_id, terminal_id, anchor, state, *, exit_code=None, note=""):
-            ended.append((state, note))
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    woken = []
+    jobs.add_finish_listener(lambda job: woken.append(job["job_id"]))
+    monkeypatch.setattr(bg, "_store", jobs)
+    body = ["> 装服务端", "  正在后台下载，完成后继续。"]
+    box = [RULE, ">", RULE]
+    info = {"id": "t1", "last_output_at": 1, "meta": {"coding": {"session_id": "s", "name": "n", "turns": True}}}
+    shown = {"lines": [*body, *box, AGY_IDLE + " · 1 task(s) · /tasks"], "unchanged_ms": 60_000, "rows": 9, "history_size": 0}
 
-        jobs = SimpleNamespace(get=lambda _: {"started_at": runner_mod.time.time(), "max_seconds": 3600})
-        monkeypatch.setattr(runner_mod, "_jobs", lambda: jobs)
-        monkeypatch.setattr(runner_mod, "_finish", fake_finish)
-        monkeypatch.setattr(runner_mod, "OWN_TASKS_SECONDS", limit)
-        monkeypatch.setattr(service_mod, "request", fake_request)
-        monkeypatch.setattr(runner_mod.asyncio, "sleep", lambda _: real_sleep(0))
-        asyncio.run(asyncio.wait_for(runner_mod._run("j", "t1", 0, 2), 10))
-        monkeypatch.undo()
-        return len(seen), ended
+    async def fake_request(method, path, **kw):
+        return {"sessions": [info]} if path == "/sessions" else shown
 
-    assert run([waiting, waiting, working, waiting, done]) == (5, [("succeeded", "")])
-    count, [(state, note)] = run([waiting], limit=0)
-    assert count == 1 and state == "succeeded" and "terminal read id=t1" in note, "a dev server never ends"
+    monkeypatch.setattr(service_mod, "request", fake_request)
+    monkeypatch.setattr(service_mod, "is_running", lambda: True)
+    monkeypatch.setattr(runner_mod, "_seen", {})
+    job_id = jobs.start_external(owner="terminal", session_id="s", kind="coding", display="x", location_label="项目",
+                                 max_seconds=600, max_running=5,
+                                 meta={"conversation": "n", "terminal_id": "t1", "anchor": 0, "echo": "装服务端"})["job_id"]
+
+    def step(at, lines=None, status=AGY_IDLE, still=60_000):
+        info["last_output_at"] = at
+        shown["unchanged_ms"] = still
+        if lines is not None:
+            shown["lines"] = [*lines, *box, status]
+        return asyncio.run(runner_mod.follow_up())
+
+    assert step(2) == 0, "the turn itself is still tracked"
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", lambda _: REAL_SLEEP(0))
+    shown["reason"] = "idle"
+    asyncio.run(runner_mod._run(job_id, "t1", 0, 2))
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", REAL_SLEEP)
+    assert woken == [job_id] and "还没全部做完" in jobs.read(job_id, 0, True)[0], "ends at once, so more can be sent meanwhile"
+
+    assert step(3, [*body, "⡿  Updating config"]) == 0, "working again"
+    waiting = AGY_IDLE + " · 1 task(s) · /tasks"
+    assert step(4, [*body, "  改好配置，等开服。"], waiting) == 0, "one report for all of it"
+    info["meta"]["held_by"] = "webui"
+    assert step(5, [*body, "  改好配置，等开服。"]) == 0, "the operator is looking at it"
+    info["meta"]["held_by"] = None
+    final = [*body, "  改好配置，等开服。", "  全部完成。"]
+    assert step(6, final, still=1000) == 0, "not still yet"
+    assert step(6, final) == 1 and woken == [job_id] * 2
+    log = jobs.read(job_id, 0, True)[0]
+    assert log.count("正在后台下载") == 1 and log.count("全部完成") == 1 and jobs.get(job_id)["state"] == "succeeded"
+    assert step(7, final) == 0 and step(8, final, AGY_IDLE + " · tip") == 0 and len(woken) == 2
+
+    assert step(9, [*final, "  开发服务器已启动。"], waiting, still=runner_mod.OWN_TASKS_SECONDS * 1000) == 1, "a server never ends"
+    jobs.update(job_id, state="cancelled")
+    assert step(10, [*final, "  别的内容。"]) == 0, "stopped on purpose"
 
 
 def _output_of(monkeypatch, screen, anchor, echo):

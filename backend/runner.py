@@ -9,6 +9,11 @@ menus (they end the turn: the screen stops and shows the question).
 A turn is a host background job owned by this runner: it ends when the screen has been still
 for ``coding_settle_seconds`` and no "esc to interrupt" (the tools' working indicator) is on it,
 or when the program exits. The job's output is the screen from where the prompt was typed.
+
+A still screen doesn't prove the work is over: these tools put long commands in their own
+background and carry on by themselves when one ends. So the terminal stays under watch after a
+turn (:func:`follow_up`): when something new was written and the screen is still again, the new
+part is added to the job and the session is woken once more.
 """
 
 from __future__ import annotations
@@ -44,12 +49,15 @@ TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.M
 # Codex 的同一个问题还决定之后要不要逐条审批，不替它答
 AUTO_TRUST_DRIVERS = ("claude", "agy")
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
-OWN_TASKS_SECONDS = 1800    # 等它自己后台的命令，最多这么久（可能是不会结束的服务）
+OWN_TASKS_SECONDS = 600     # 还有自己后台的命令时，画面这么久没动才把新内容报上去（命令可能是不会结束的服务）
 READY_TIMEOUT_MS = 45_000
 STARTING_SECONDS = 180      # 任务先建好、终端后打开：这段时间里没有终端 ID 是正常的
 OUTPUT_HISTORY_CAP = 3000
 
+OWN_TASKS_NOTE = "还没全部做完：它有命令在自己后台跑，跑完会自己接着干。有新进展时系统会再唤醒你，不用反复查。"
+
 _watchers: Dict[str, asyncio.Task] = {}
+_seen: Dict[str, int] = {}  # 终端 ID -> 已经看过的最后一次输出时间
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
@@ -125,6 +133,9 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
     await asyncio.to_thread(coding.set_terminal, turn.session_id, turn.name, info["id"])
 
     before = await service.request("GET", f"/sessions/{info['id']}/screen")
+    if _busy(before) and int(before.get("unchanged_ms") or 0) < STUCK_SECONDS * 1000:
+        raise LocationError(f"它停下后又自己接着在干活（终端 {info['id']}），现在发会打断它。等它停下系统会唤醒你，到时再发；"
+                            f"要马上打断就用 terminal send id={info['id']} 按 Escape。")
     anchor = _anchor(before)
     items: List[Dict[str, Any]] = []
     if "\n" in turn.prompt.strip():
@@ -242,7 +253,6 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
         job = await asyncio.to_thread(jobs.get, job_id)
         deadline = float(job.get("started_at") or time.time()) + float(job.get("max_seconds") or 3600)
         busy_since: Optional[float] = None
-        waiting_since: Optional[float] = None
         await asyncio.sleep(1.0)
         while True:
             if time.time() > deadline:
@@ -267,19 +277,8 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
             if screen.get("reason") not in ("idle", "partial", "refreshing"):
                 continue
             if not _busy(screen):
-                busy_since = None
-                if not _own_tasks(screen):
-                    await _finish(job_id, terminal_id, anchor, "succeeded")
-                    return
-                waiting_since = waiting_since or time.time()
-                if time.time() - waiting_since >= OWN_TASKS_SECONDS:
-                    await _finish(job_id, terminal_id, anchor, "succeeded",
-                                  note=f"它放在自己后台的命令 {OWN_TASKS_SECONDS // 60} 分钟还没结束（也可能是一直运行的服务），"
-                                       f"先不等了；之后的进展用 terminal read id={terminal_id} 看。")
-                    return
-                await asyncio.sleep(2)  # 画面一直不动，wait 会马上返回
-                continue
-            waiting_since = None
+                await _finish(job_id, terminal_id, anchor, "succeeded", note=OWN_TASKS_NOTE if _own_tasks(screen) else "")
+                return
             if screen.get("reason") == "idle":
                 busy_since = busy_since or time.time()
                 if time.time() - busy_since >= STUCK_SECONDS:
@@ -307,6 +306,85 @@ def _own_tasks(screen: Dict[str, Any]) -> bool:
     """The tool is waiting for a command it put in its own background (only the status bar counts)."""
     shown = [str(line) for line in screen.get("lines") or [] if str(line).strip()]
     return bool(shown and OWN_TASKS.search(shown[-1]))
+
+
+async def follow_up() -> int:
+    """Report what a tool wrote after its turn was over (it carried on by itself, or someone answered it)."""
+    if not service.is_running():
+        return 0
+    try:
+        sessions = (await service.request("GET", "/sessions")).get("sessions") or []
+    except service.TerminalServiceError:
+        return 0
+    for gone in set(_seen) - {s["id"] for s in sessions}:
+        del _seen[gone]
+    settle_ms = max(5, load_config().coding_settle_seconds) * 1000
+    told = 0
+    for info in sessions:
+        meta = info.get("meta") or {}
+        link = meta.get("coding") or {}
+        terminal_id, output_at = info["id"], int(info.get("last_output_at") or 0)
+        if not link.get("turns") or info.get("exited") or _seen.get(terminal_id) == output_at:
+            continue
+        if meta.get("held_by"):
+            _seen[terminal_id] = output_at  # 操作员自己在用，看得到
+            continue
+        job = await asyncio.to_thread(_last_turn, str(link.get("session_id") or ""), str(link.get("name") or ""))
+        if job is None or job.get("state") == "running":
+            continue
+        turn = job.get("meta") or {}
+        if job.get("state") == "cancelled" or turn.get("terminal_id") != terminal_id:
+            _seen[terminal_id] = output_at
+            continue
+        try:
+            screen = await service.request("GET", f"/sessions/{terminal_id}/screen")
+            still = int(screen.get("unchanged_ms") or 0)
+            wait = STUCK_SECONDS * 1000 if _busy(screen) else OWN_TASKS_SECONDS * 1000 if _own_tasks(screen) else settle_ms
+            if still < wait:
+                continue
+            text = await _output(terminal_id, int(turn.get("anchor") or 0), str(turn.get("echo") or ""))
+        except service.TerminalServiceError:
+            continue
+        _seen[terminal_id] = output_at
+        if await asyncio.to_thread(_tell_more, job, text, OWN_TASKS_NOTE if _own_tasks(screen) else ""):
+            logger.info("[终端] 编程对话「%s」停下后又有新内容，再唤醒一次（任务 %s）", link.get("name"), job["job_id"])
+            told += 1
+    return told
+
+
+def _last_turn(session_id: str, name: str) -> Optional[Dict[str, Any]]:
+    return next((job for job in _jobs().list(session_id)
+                 if job.get("kind") == "coding" and (job.get("meta") or {}).get("conversation") == name), None)
+
+
+def _tell_more(job: Dict[str, Any], text: str, note: str) -> bool:
+    jobs, job_id = _jobs(), job["job_id"]
+    new = _new_part(jobs.read(job_id, 0, True)[0], text)
+    if not new or jobs.get(job_id).get("state") == "running":
+        return False
+    jobs.update(job_id, state="running")
+    jobs.write_external(job_id, f"\n（上面停下之后，它又接着做了，以下是新内容）\n{new}\n" + (f"\n（{note}）\n" if note else ""))
+    jobs.finish_external(job_id, "succeeded")  # 结束时宿主会唤醒会话
+    return True
+
+
+def _new_part(old: str, text: str) -> str:
+    """``text`` from its first line that isn't in ``old`` ("" = nothing new).
+
+    只比文字和数字，换过窗口宽度重新折行的不算新。不看输入框和它下面的状态栏；带省略号的行
+    （折叠起来的命令）会随宽度和计数变，也不能说明有新进展。
+    """
+    def plain(value: str) -> str:
+        return "".join(ch for ch in value if ch.isalnum())
+
+    lines = text.splitlines()
+    end = next((at for at in range(len(lines) - 1, -1, -1) if re.match(r"\s*[>›❯]", lines[at])), len(lines) - 1)
+    known = plain(old)
+    for at, line in enumerate(lines[:end]):
+        words = plain(line)
+        if len(words) >= 2 and "..." not in line and "…" not in line and words not in known:
+            return "\n".join(lines[at:])
+    return ""
 
 
 async def _press(terminal_id: str, key: str) -> None:
