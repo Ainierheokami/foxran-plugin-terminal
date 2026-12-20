@@ -43,6 +43,7 @@ TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.M
 AUTO_TRUST_DRIVERS = ("claude", "agy")
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
 READY_TIMEOUT_MS = 45_000
+STARTING_SECONDS = 180      # 任务先建好、终端后打开：这段时间里没有终端 ID 是正常的
 OUTPUT_HISTORY_CAP = 3000
 
 _watchers: Dict[str, asyncio.Task] = {}
@@ -381,10 +382,12 @@ async def adopt_orphans() -> int:
     for job in running:
         meta = job.get("meta") or {}
         terminal_id = str(meta.get("terminal_id") or "")
+        if not terminal_id and time.time() - float(job.get("started_at") or 0) < STARTING_SECONDS:
+            continue  # 正在打开终端，不是重启前留下的
         if terminal_id and alive.get(terminal_id):
             _watch(job["job_id"], terminal_id, int(meta.get("anchor") or 0), cfg)
             logger.info("[终端] 接回编程对话任务 %s（终端 %s）", job["job_id"], terminal_id)
         else:
-            await asyncio.to_thread(jobs.write_external, job["job_id"], "（终端已经不在了，这一轮没跟踪到结束。）\n")
+            await asyncio.to_thread(jobs.write_external, job["job_id"], "（和终端失去了联系，不知道这一轮做了多少、做完没有；先检查实际结果再决定要不要重发。）\n")
             await asyncio.to_thread(jobs.finish_external, job["job_id"], "lost")
     return len(running)

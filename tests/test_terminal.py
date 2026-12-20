@@ -601,7 +601,11 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
     async def scenario():
         runner_mod.register()
         try:
-            first, started = await turn("make it blue")
+            opening = asyncio.create_task(turn("make it blue"))
+            await asyncio.sleep(1.5)  # 终端还在打开，定时检查正好跑到
+            await runner_mod.adopt_orphans()
+            assert [job["state"] for job in jobs.list()] == ["running"], "a turn being started is not an orphan"
+            first, started = await opening
             terminal_id = started["meta"]["terminal_id"]
             job, text = await finished(first)
             assert job["state"] == "succeeded" and "* done: make it blue" in text, text
@@ -641,6 +645,19 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
 
     service_mod._client = None
     asyncio.run(scenario())
+
+
+def test_turns_left_by_a_restart_before_their_terminal_opened_are_closed(monkeypatch, tmp_path):
+    from app.projects import background as bg
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    monkeypatch.setattr(runner_mod.service, "is_running", lambda: False)
+    ids = [jobs.start_external(owner="terminal", session_id="s", kind="coding", display="x", location_label="项目",
+                               max_seconds=600, max_running=5)["job_id"] for _ in range(2)]
+    jobs.update(ids[0], started_at=runner_mod.time.time() - runner_mod.STARTING_SECONDS - 1)
+    asyncio.run(runner_mod.adopt_orphans())
+    assert [jobs.get(i)["state"] for i in ids] == ["lost", "running"]
 
 
 def test_windows_tools_start_by_full_path():
