@@ -55,8 +55,10 @@ def _program(agent: Dict[str, Any], resume_id: str, new_session_id: str = "") ->
 def coding_place(session_id: str, name: str, cfg: TerminalConfig) -> Tuple[Place, Dict[str, Any]]:
     """Where and how to resume conversation ``name`` of this chat session interactively."""
     from app.config.projects_config import load_projects_config
+    from app.projects import coding_agents
     from app.projects.coding_agents import CodingAgentError, find_agent, get_conversations
 
+    takeover_agent = getattr(coding_agents, "takeover_agent", None)
     conversations = get_conversations()
     conversation = conversations.get(session_id, name)
     if conversation is None:
@@ -70,7 +72,9 @@ def coding_place(session_id: str, name: str, cfg: TerminalConfig) -> Tuple[Place
         raise LocationError(f"对话「{name}」已经被 {conversation['held_by']} 接管。")
     config = load_projects_config()
     try:
-        agent = find_agent(config, str(conversation.get("agent") or ""))
+        # 宿主 4.15.29 起：带上项目目录和会话现在的权限；更早的宿主只有配置里的参数
+        agent = (takeover_agent(conversation, config) if takeover_agent
+                 else find_agent(config, str(conversation.get("agent") or "")))
     except CodingAgentError as exc:
         raise LocationError(str(exc)) from exc
     program = _program(agent, str(conversation.get("resume_id") or ""))
@@ -78,6 +82,18 @@ def coding_place(session_id: str, name: str, cfg: TerminalConfig) -> Tuple[Place
     place = place_for(agent, program, str(conversation.get("target") or ""), str(launch.get("cwd") or ""),
                       launch.get("wsl"), name, cfg)
     return place, conversation
+
+
+def _windows_argv(found: Optional[str], program: List[str]) -> List[str]:
+    """Start the program PATH has, by full path: given a bare name, cmd.exe would first run a file
+    of that name in the project directory."""
+    if not found:
+        raise LocationError(f"这台机器上找不到命令 {program[0]}（PATH 里没有）")
+    found = os.path.abspath(found)
+    if found.lower().endswith((".cmd", ".bat")):
+        # npm 装的是 codex.cmd 这种，要 cmd.exe 跑；加 call 才不会把带空格的路径两边的引号去掉
+        return ["cmd.exe", "/c", "call", found, *program[1:]]
+    return [found, *program[1:]]
 
 
 def place_for(agent: Dict[str, Any], program: List[str], target: str, cwd: str, wsl: Optional[List[str]],
@@ -98,11 +114,10 @@ def place_for(agent: Dict[str, Any], program: List[str], target: str, cwd: str, 
     directory = cwd or str(Path.home())
     if not Path(directory).is_dir():
         raise LocationError(f"对话当时的目录不在了：{directory}")
+    found = shutil.which(program[0], path=(env or {}).get("PATH") or os.environ.get("PATH"))
     if os.name == "nt":
-        # npm 装的是 claude.cmd / codex.cmd，交给 cmd.exe 找
-        argv = ["cmd.exe", "/c", *program]
+        argv = _windows_argv(found, program)
     else:
-        found = shutil.which(program[0], path=(env or {}).get("PATH") or os.environ.get("PATH"))
         argv = [found, *program[1:]] if found else ["bash", "-lc", shlex.join(program)]
     return Place(kind="project", label=f"本机 · {label}", argv=argv, cwd=directory, display_cwd=directory,
                  shell_kind=agent["driver"], env=dict(env or {}))

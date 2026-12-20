@@ -525,7 +525,8 @@ def test_coding_conversation_in_terminal(foxterm, project, conversations):
     ctx = SimpleNamespace(session_id="webui:c1", platform="webui")
     opened = _run(tool, ctx, action="open", coding="fix-bug")
     assert opened.success, opened.error
-    assert "FAKE-CLAUDE args: --resume abc-123" in opened.data
+    assert "--resume abc-123" in opened.data
+    assert "FAKE-CLAUDE args: --permission-mode" in opened.data  # 会话是完全访问：接管时也是
     terminal_id = opened.metadata["terminal_id"]
     held = conversations.get("webui:c1", "fix-bug")["held_by"]
     assert held == coding_mod.holder_label(terminal_id)
@@ -640,6 +641,15 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
 
     service_mod._client = None
     asyncio.run(scenario())
+
+
+def test_windows_tools_start_by_full_path():
+    """A codex.cmd inside the project must not be picked over the installed one."""
+    build = coding_mod._windows_argv
+    assert build("/npm dir/codex.CMD", ["codex", "-C", "x"]) == ["cmd.exe", "/c", "call", "/npm dir/codex.CMD", "-C", "x"]
+    assert build("/agy/agy.exe", ["agy", "--x"]) == ["/agy/agy.exe", "--x"]
+    with pytest.raises(locations_mod.LocationError, match="找不到命令 codex"):
+        build(None, ["codex"])
 
 
 def test_busy_from_the_screen_or_the_title():
