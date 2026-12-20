@@ -39,8 +39,10 @@ BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
 # 干活时的转圈点阵字符：codex 在标题栏开头，agy 在屏幕上某一行开头（它底部写的是 "esc to cancel"，
 # 和 Claude Code 问确认时一样，不能当忙碌标志）
 SPINNER = re.compile(r"^\s*[\u2801-\u28ff](\s|$)")
-# agy 把耗时的命令放到自己后台时，输入框空出来，底部状态栏写 "1 task(s) · /tasks"；命令结束后它会自己接着干
-OWN_TASKS = re.compile(r"·\s*[1-9]\d* task\(s\)\s*·\s*/tasks")
+# 把耗时的命令放到自己后台时，输入框空出来，界面底部另有一处标着：agy 的状态栏写 "1 task(s) · /tasks"，
+# Claude Code 的状态栏写 "1 shell · ↓ to manage"，codex 在输入框上面写 "1 background terminal running · /ps to view"。
+# 命令结束后 agy 和 Claude Code 会自己接着干，codex 不会
+OWN_TASKS = re.compile(r"·\s*[1-9]\d* task\(s\)\s*·\s*/tasks|·\s*[1-9]\d* shells?\s*·|^\s*[1-9]\d* background terminals? running\s*·\s*/ps\b")
 # 第一次在某个目录里启动时问要不要信任它
 TRUST = re.compile(r"do you trust the (files|contents)|trust this folder|project you created or one you trust", re.IGNORECASE)
 # 选中的那一项（"> Yes, I trust this folder"、"❯ 1. Yes, proceed"）
@@ -54,10 +56,12 @@ READY_TIMEOUT_MS = 45_000
 STARTING_SECONDS = 180      # 任务先建好、终端后打开：这段时间里没有终端 ID 是正常的
 OUTPUT_HISTORY_CAP = 3000
 
-OWN_TASKS_NOTE = "还没全部做完：它有命令在自己后台跑，跑完会自己接着干。有新进展时系统会再唤醒你，不用反复查。"
+OWN_TASKS_NOTE = "还没全部做完：它有命令在自己后台跑。有新进展或者命令结束时系统会再唤醒你，不用反复查。"
+OWN_TASKS_ENDED = "它放在后台的命令结束了，但它停着没有接着干。要它看结果、继续做，就用 coding_agent send 告诉它。"
 
 _watchers: Dict[str, asyncio.Task] = {}
 _seen: Dict[str, int] = {}  # 终端 ID -> 已经看过的最后一次输出时间
+_asking: Dict[str, Dict[str, Any]] = {}  # 停在信任问题上、还没开始第一轮的终端 -> 开它时的情况
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
@@ -119,13 +123,20 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
     cfg = load_config()
     try:
         info = await coding.live_terminal(turn.session_id, turn.name)
-        if info is not None and turn.fresh:
+        asked = _asking.pop(info["id"], None) if info is not None else None
+        if asked is not None and asked["opening"] == _opening(turn):
+            # 上次停在信任问题上：回答过了就接着用这个终端，重开又会再问一遍
+            screen = await service.request("GET", f"/sessions/{info['id']}/screen")
+            if TRUST.search("\n".join(screen.get("lines") or [])):
+                _asking[info["id"]] = asked
+                raise LocationError(f"终端 {info['id']} 还停在要不要信任目录的问题上，先用 terminal read/send 回答它。")
+        elif info is not None and turn.fresh:
             # 重开对话：旧界面里的上下文不要了
             await service.request("DELETE", f"/sessions/{info['id']}")
             info = None
     except service.TerminalServiceError as exc:
         raise RunnerUnavailable(str(exc)) from exc
-    resume_id = turn.resume_id
+    resume_id = asked["resume_id"] if info is not None and asked is not None else turn.resume_id
     if info is None:
         info, resume_id = await _open(turn, cfg)
     elif (info.get("meta") or {}).get("held_by"):
@@ -150,6 +161,12 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
     _watch(turn.job_id, info["id"], anchor, cfg)
     logger.info("[终端] 编程对话「%s」这一轮在终端 %s 里跑（任务 %s）", turn.name, info["id"], turn.job_id)
     return {"resume_id": resume_id, "meta": meta}
+
+
+def _opening(turn: Any) -> Any:
+    """What a terminal is opened with; another tool, place or set of permissions needs a new one."""
+    location = turn.location
+    return turn.agent, location.target_name, location.remote_cwd if location.target_name else location.host_cwd
 
 
 async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
@@ -191,6 +208,7 @@ async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
     text = "\n".join(screen.get("lines") or [])
     if TRUST.search(text):
         if agent["driver"] not in AUTO_TRUST_DRIVERS or not TRUST_YES.search(text):
+            _asking[info["id"]] = {"opening": _opening(turn), "resume_id": resume_id}
             raise LocationError(f"{place.label} 启动时在问要不要信任这个目录，没有替你回答。终端 {info['id']} 开着："
                                 f"用 terminal read/send 看清楚再回答，然后再 coding_agent send。\n画面：\n{text.strip()[-1500:]}")
         # 第一次进一个目录先问信任（选中的是“是”）；非交互模式本来就不问
@@ -303,9 +321,9 @@ def _busy(screen: Dict[str, Any]) -> bool:
 
 
 def _own_tasks(screen: Dict[str, Any]) -> bool:
-    """The tool is waiting for a command it put in its own background (only the status bar counts)."""
+    """A command the tool put in its own background is still running (only the bottom of the interface counts)."""
     shown = [str(line) for line in screen.get("lines") or [] if str(line).strip()]
-    return bool(shown and OWN_TASKS.search(shown[-1]))
+    return any(OWN_TASKS.search(line) for line in shown[-7:])
 
 
 async def follow_up() -> int:
@@ -359,11 +377,18 @@ def _last_turn(session_id: str, name: str) -> Optional[Dict[str, Any]]:
 
 def _tell_more(job: Dict[str, Any], text: str, note: str) -> bool:
     jobs, job_id = _jobs(), job["job_id"]
-    new = _new_part(jobs.read(job_id, 0, True)[0], text)
-    if not new or jobs.get(job_id).get("state") == "running":
+    old = jobs.read(job_id, 0, True)[0]
+    new = _new_part(old, text)
+    if new:
+        more = f"（上面停下之后，它又接着做了，以下是新内容）\n{new}" + (f"\n\n（{note}）" if note else "")
+    elif not note and old.rstrip().endswith(f"（{OWN_TASKS_NOTE}）"):
+        more = f"（{OWN_TASKS_ENDED}）"
+    else:
+        return False
+    if jobs.get(job_id).get("state") == "running":
         return False
     jobs.update(job_id, state="running")
-    jobs.write_external(job_id, f"\n（上面停下之后，它又接着做了，以下是新内容）\n{new}\n" + (f"\n（{note}）\n" if note else ""))
+    jobs.write_external(job_id, f"\n{more}\n")
     jobs.finish_external(job_id, "succeeded")  # 结束时宿主会唤醒会话
     return True
 

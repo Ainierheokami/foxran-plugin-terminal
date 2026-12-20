@@ -657,6 +657,59 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
     asyncio.run(scenario())
 
 
+@live
+def test_after_answering_the_trust_question_the_same_terminal_is_used(foxterm, project, conversations, monkeypatch, tmp_path):
+    """2026-12-21: Claude Code preselects "No"; sending again opened a new terminal that asked the same question."""
+    from app.projects import background as bg
+    from app.projects.coding_runners import CodingTurn
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    monkeypatch.setattr(runner_mod, "_asking", {})
+    (tmp_path / "bin" / "claude").write_text("""#!/bin/bash
+printf ' Trust this folder?\\n\\n > No, exit\\n   Yes, I trust this folder\\n'
+read -s ans; clear
+while true; do read -p '> ' line || exit 0; echo "* done: $line ($*)"; done
+""")
+    config_mod.save_config(config_mod.TerminalConfig(coding_settle_seconds=2))
+    agent = {"name": "claude", "driver": "claude", "command": "claude", "interactive_args": []}
+
+    async def turn(prompt):
+        job = jobs.start_external(owner="terminal", session_id="webui:c1", kind="coding", display=prompt,
+                                  location_label="项目", max_seconds=600, max_running=9, meta={"conversation": "fix-bug"})
+        started = await runner_mod.start_turn(CodingTurn(
+            job_id=job["job_id"], session_id="webui:c1", name="fix-bug", prompt=prompt, agent=dict(agent),
+            location=bg.Location(label="项目", host_cwd=str(tmp_path / "work")), resume_id="", fresh=True))
+        return job["job_id"], started
+
+    async def scenario():
+        runner_mod.register()
+        try:
+            with pytest.raises(locations_mod.LocationError, match="要不要信任"):
+                await turn("a")
+            with pytest.raises(locations_mod.LocationError, match="还停在要不要信任"):
+                await turn("b")
+            [info] = (await service_mod.request("GET", "/sessions"))["sessions"]
+            await service_mod.request("POST", f"/sessions/{info['id']}/input", json={"items": [{"key": "Enter"}]})
+            await asyncio.sleep(1)
+            job_id, started = await turn("make it blue")
+            assert started["meta"]["terminal_id"] == info["id"]
+            for _ in range(100):
+                if jobs.get(job_id)["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            text = jobs.read(job_id, 0, True)[0]
+            assert f"* done: make it blue (--session-id {started['resume_id']})" in text, text
+            with pytest.raises(locations_mod.LocationError, match="要不要信任"):  # 重开对话照旧换新终端
+                await turn("start over")
+            assert info["id"] not in [s["id"] for s in (await service_mod.request("GET", "/sessions"))["sessions"]]
+        finally:
+            runner_mod.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())
+
+
 def test_turns_left_by_a_restart_before_their_terminal_opened_are_closed(monkeypatch, tmp_path):
     from app.projects import background as bg
 
@@ -692,6 +745,14 @@ def test_busy_from_the_screen_or_the_title():
 AGY_IDLE = "? for shortcuts          auto · Gemini Hydrogen · medium"
 RULE = "─" * 40
 REAL_SLEEP = asyncio.sleep
+
+
+def test_commands_left_in_the_tools_own_background():
+    own = runner_mod._own_tasks
+    assert own({"lines": ["❯", RULE, "  ⏵⏵ auto mode on · 1 shell · ↓ to manage", ""]})
+    assert own({"lines": ["  2 background terminals running · /ps to view · /stop to close", "", RULE, "› Ask Codex", RULE, "  model", "  ← for agents"]})
+    assert not own({"lines": ["✻ Baked for 2s · done 10:19 AM", RULE, "❯", RULE, "  ⏵⏵ auto mode on (shift+tab to cycle)"]})
+    assert not own({"lines": ["有 · 1 task(s) · /tasks", *["正文"] * 7]}) and not own({"lines": None})
 
 
 def test_new_part_ignores_rewrapping_the_input_box_and_the_status_bar():
@@ -752,6 +813,13 @@ def test_what_a_tool_does_after_its_turn_is_reported_once(monkeypatch, tmp_path)
     log = jobs.read(job_id, 0, True)[0]
     assert log.count("正在后台下载") == 1 and log.count("全部完成") == 1 and jobs.get(job_id)["state"] == "succeeded"
     assert step(7, final) == 0 and step(8, final, AGY_IDLE + " · tip") == 0 and len(woken) == 2
+
+    codex = [*final, "• 已放后台", "  1 background terminal running · /ps to view · /stop to close"]
+    long_ago = runner_mod.OWN_TASKS_SECONDS * 1000
+    assert step(81, codex) == 0 and step(82, codex, still=long_ago) == 1
+    assert step(83, codex[:-1]) == 1 and step(84, codex[:-1]) == 0, "codex doesn't carry on when its command ends: say so, once"
+    assert jobs.read(job_id, 0, True)[0].rstrip().endswith(f"（{runner_mod.OWN_TASKS_ENDED}）")
+    final = codex[:-1]
 
     assert step(9, [*final, "  开发服务器已启动。"], waiting, still=runner_mod.OWN_TASKS_SECONDS * 1000) == 1, "a server never ends"
     jobs.update(job_id, state="cancelled")
