@@ -385,11 +385,12 @@ def _tell_more(job: Dict[str, Any], text: str, note: str) -> bool:
         more = f"（{OWN_TASKS_ENDED}）"
     else:
         return False
+    if hasattr(jobs, "add_external_result"):
+        return jobs.add_external_result(job_id, f"\n{more}\n")
+    # 宿主 4.15.29 及以前：汇报过的任务再唤醒会被丢掉，只能把内容记下，问起时查得到
     if jobs.get(job_id).get("state") == "running":
         return False
-    jobs.update(job_id, state="running")
     jobs.write_external(job_id, f"\n{more}\n")
-    jobs.finish_external(job_id, "succeeded")  # 结束时宿主会唤醒会话
     return True
 
 
