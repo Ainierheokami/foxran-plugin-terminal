@@ -31,6 +31,8 @@ logger = setup_logger(__name__)
 NAME = "terminal"
 # Claude Code / Codex 干活时底部有这行；问确认时是 "Esc to cancel"，不算在忙
 BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
+# 干活时标题栏开头有个转圈的点阵字符；屏幕上的提示偶尔被重画盖掉时靠它
+TITLE_SPINNER = re.compile(r"^\s*[\u2801-\u28ff]")
 # 第一次在某个目录里启动时问要不要信任它
 TRUST = re.compile(r"do you trust the (files|contents)|trust this folder|project you created or one you trust", re.IGNORECASE)
 # 选中的那一项（"> Yes, I trust this folder"、"❯ 1. Yes, proceed"）
@@ -127,7 +129,7 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
     # 紧跟在文字后面的回车有的界面会当成输入的一部分，隔一下
     items += [{"sleep_ms": 300}, {"key": "Enter"}]
     await service.request("POST", f"/sessions/{info['id']}/input", json={"items": items})
-    meta = {"terminal_id": info["id"], "anchor": anchor}
+    meta = {"terminal_id": info["id"], "anchor": anchor, "echo": _echo(turn.prompt)}
     await asyncio.to_thread(_jobs().update, turn.job_id, meta={**_jobs().get(turn.job_id)["meta"], **meta})
     _watch(turn.job_id, info["id"], anchor, cfg)
     logger.info("[终端] 编程对话「%s」这一轮在终端 %s 里跑（任务 %s）", turn.name, info["id"], turn.job_id)
@@ -213,6 +215,11 @@ def _anchor(screen: Dict[str, Any]) -> int:
     return size + row
 
 
+def _echo(prompt: str) -> str:
+    """The start of the prompt as the interface shows it back, to find where this turn begins."""
+    return next((line.strip() for line in prompt.splitlines() if line.strip()), "")[:24]
+
+
 # --- watching a turn ------------------------------------------------------------------------------
 
 def _watch(job_id: str, terminal_id: str, anchor: int, cfg: TerminalConfig) -> None:
@@ -253,7 +260,7 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
                 return
             if screen.get("reason") not in ("idle", "partial", "refreshing"):
                 continue
-            busy = BUSY.search("\n".join(screen.get("lines") or []))
+            busy = _busy(screen)
             if not busy:
                 await _finish(job_id, terminal_id, anchor, "succeeded")
                 return
@@ -275,6 +282,10 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
             pass
 
 
+def _busy(screen: Dict[str, Any]) -> bool:
+    return bool(BUSY.search("\n".join(screen.get("lines") or [])) or TITLE_SPINNER.match(str(screen.get("title") or "")))
+
+
 async def _press(terminal_id: str, key: str) -> None:
     try:
         await service.request("POST", f"/sessions/{terminal_id}/input", json={"items": [{"key": key}]})
@@ -285,13 +296,14 @@ async def _press(terminal_id: str, key: str) -> None:
 async def _finish(job_id: str, terminal_id: str, anchor: int, state: str, *, exit_code: Optional[int] = None,
                   note: str = "") -> None:
     text = ""
+    jobs = _jobs()
     try:
-        text = await _output(terminal_id, anchor)
-    except service.TerminalServiceError:
+        echo = str(((await asyncio.to_thread(jobs.get, job_id)).get("meta") or {}).get("echo") or "")
+        text = await _output(terminal_id, anchor, echo)
+    except (service.TerminalServiceError, ValueError):
         pass
     if note:
         text = f"{text}\n\n（{note}）" if text else f"（{note}）"
-    jobs = _jobs()
     if text:
         await asyncio.to_thread(jobs.write_external, job_id, text + "\n")
     await asyncio.to_thread(jobs.finish_external, job_id, state, exit_code)
@@ -302,11 +314,15 @@ async def _finish(job_id: str, terminal_id: str, anchor: int, state: str, *, exi
                                 str(meta.get("conversation") or ""), "", terminal_id)
 
 
-async def _output(terminal_id: str, anchor: int) -> str:
-    """The screen from the turn's input line on (scrolled-off lines included)."""
+async def _output(terminal_id: str, anchor: int, echo: str = "") -> str:
+    """The screen from where this turn's prompt is shown (scrolled-off lines included).
+
+    Codex 的输入框固定在底部，对话插在它上面，按输入行往下取只剩状态栏；所以先找界面回显的提示词，
+    找不到（被折叠成“粘贴了 N 行”、清过屏）再从输入行取。
+    """
     now = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": 0})
     size = int(now.get("history_size") or 0)
-    want = max(0, min(size - anchor, OUTPUT_HISTORY_CAP))
+    want = max(0, min(size - anchor + (int(now.get("rows") or 0) if size else 0), size, OUTPUT_HISTORY_CAP))
     screen = now
     if want:
         screen = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": want})
@@ -315,6 +331,12 @@ async def _output(terminal_id: str, anchor: int) -> str:
     lines = list(screen.get("lines") or [])
     first = size - len(history)
     numbered = [(first + i, line) for i, line in enumerate(history)] + [(size + i, line) for i, line in enumerate(lines)]
+    shown = re.compile(r"^\s*[>›❯]\s*" + re.escape(echo)) if echo else None
+    start = next((at for at, line in reversed(numbered) if shown and shown.match(line)), None)
+    if start is None and screen.get("alt_screen"):
+        start = size  # 全屏界面没有滚动历史，提示词已经翻出去了：给整个画面
+    if start is not None:
+        anchor = start
     picked = [line for at, line in numbered if at >= anchor] if anchor <= size + len(lines) else []
     if sum(1 for line in picked if line.strip()) < 2:
         picked = lines  # 清过屏或整屏重画：给整个画面

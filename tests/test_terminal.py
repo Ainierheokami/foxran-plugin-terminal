@@ -497,7 +497,8 @@ def test_interactive_program_per_driver():
     assert program(claude, "id1") == ["claude", "--permission-mode", "default", "--resume", "id1"]
     assert program(claude, "") == ["claude", "--permission-mode", "default"]
     assert program(claude, "", "new-uuid") == ["claude", "--permission-mode", "default", "--session-id", "new-uuid"]
-    assert program({"driver": "codex", "command": "codex"}, "id2") == ["codex", "resume", "id2"]
+    assert program({"driver": "codex", "command": "codex"}, "id2") == [
+        "codex", "resume", "id2", "-c", "check_for_update_on_startup=false"]
     assert program({"driver": "agy", "command": "agy"}, "id3") == ["agy", "--conversation", "id3"]
     with pytest.raises(locations_mod.LocationError, match="plain"):
         program({"name": "x", "driver": "plain", "command": "x"}, "")
@@ -639,6 +640,39 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
 
     service_mod._client = None
     asyncio.run(scenario())
+
+
+def test_busy_from_the_screen_or_the_title():
+    busy = runner_mod._busy
+    assert busy({"lines": ["• Working (2s • esc to interrupt)"], "title": "fix | app"})
+    assert busy({"lines": ["› Ask Codex to do anything"], "title": "⠦ 写文件 | app"})
+    assert not busy({"lines": ["› Ask Codex to do anything"], "title": "写文件 | app"})
+    assert not busy({"lines": [], "title": "✳ Claude Code"}) and not busy({"lines": None, "title": None})
+
+
+def _output_of(monkeypatch, screen, anchor, echo):
+    async def fake_request(method, path, params=None, **kw):
+        want = int((params or {}).get("history") or 0)
+        return {"rows": 4, "history_size": len(screen["past"]), "lines": screen["lines"], "alt_screen": screen.get("alt", False),
+                "history": screen["past"][-want:] if want else []}
+
+    monkeypatch.setattr(service_mod, "request", fake_request)
+    return asyncio.run(runner_mod._output("t1", anchor, echo))
+
+
+def test_output_starts_at_the_prompt_even_above_the_input_box(monkeypatch):
+    """Codex pins its input box to the bottom and inserts the conversation above it."""
+    footer = ["› Ask Codex to do anything", "  model · dir · 修登录"]
+    lines = ["› 旧任务", "• 旧回复", "› 修登录", "• 修好了", *footer]
+    assert _output_of(monkeypatch, {"past": [], "lines": lines}, 4, "修登录") == "\n".join(lines[2:])
+    # 往上滚出去的部分也要，哪怕在当时的输入行之上
+    text = _output_of(monkeypatch, {"past": ["header", "› 修登录", "• 一", "• 二"], "lines": ["• 三", "", *footer]}, 3, "修登录")
+    assert text.startswith("› 修登录\n• 一\n• 二\n• 三")
+    # 全屏界面里提示词翻没了：给整个画面，不能只剩状态栏
+    full = _output_of(monkeypatch, {"past": [], "lines": ["• 很长的回复", "• 结论", *footer], "alt": True}, 2, "修登录")
+    assert full.startswith("• 很长的回复")
+    # 回显被折叠：照旧从输入行取
+    assert _output_of(monkeypatch, {"past": [], "lines": ["a", "> [Pasted text #1]", "● 好了"]}, 1, "修登录").startswith("> [Pasted")
 
 
 @pytest.mark.parametrize("meta, guarded", [

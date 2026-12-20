@@ -45,7 +45,8 @@ def _program(agent: Dict[str, Any], resume_id: str, new_session_id: str = "") ->
             return [command, *extra, "--session-id", new_session_id]
         return [command, *extra, *(["--resume", resume_id] if resume_id else [])]
     if driver == "codex":
-        return [command, *(["resume", resume_id] if resume_id else []), *extra]
+        # 启动时的“有新版本”选单会把敲进去的提示词和回车当成选了“立即更新”
+        return [command, *(["resume", resume_id] if resume_id else []), "-c", "check_for_update_on_startup=false", *extra]
     if driver == "agy":
         return [command, *extra, *(["--conversation", resume_id] if resume_id else [])]
     raise LocationError(f"「{agent.get('name')}」是通用驱动（plain），没有可以接着的交互会话；直接用 terminal open command=… 开它。")
