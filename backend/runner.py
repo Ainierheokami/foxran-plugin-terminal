@@ -34,6 +34,8 @@ BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
 # 干活时的转圈点阵字符：codex 在标题栏开头，agy 在屏幕上某一行开头（它底部写的是 "esc to cancel"，
 # 和 Claude Code 问确认时一样，不能当忙碌标志）
 SPINNER = re.compile(r"^\s*[\u2801-\u28ff](\s|$)")
+# agy 把耗时的命令放到自己后台时，输入框空出来，底部状态栏写 "1 task(s) · /tasks"；命令结束后它会自己接着干
+OWN_TASKS = re.compile(r"·\s*[1-9]\d* task\(s\)\s*·\s*/tasks")
 # 第一次在某个目录里启动时问要不要信任它
 TRUST = re.compile(r"do you trust the (files|contents)|trust this folder|project you created or one you trust", re.IGNORECASE)
 # 选中的那一项（"> Yes, I trust this folder"、"❯ 1. Yes, proceed"）
@@ -42,6 +44,7 @@ TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.M
 # Codex 的同一个问题还决定之后要不要逐条审批，不替它答
 AUTO_TRUST_DRIVERS = ("claude", "agy")
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
+OWN_TASKS_SECONDS = 1800    # 等它自己后台的命令，最多这么久（可能是不会结束的服务）
 READY_TIMEOUT_MS = 45_000
 STARTING_SECONDS = 180      # 任务先建好、终端后打开：这段时间里没有终端 ID 是正常的
 OUTPUT_HISTORY_CAP = 3000
@@ -239,6 +242,7 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
         job = await asyncio.to_thread(jobs.get, job_id)
         deadline = float(job.get("started_at") or time.time()) + float(job.get("max_seconds") or 3600)
         busy_since: Optional[float] = None
+        waiting_since: Optional[float] = None
         await asyncio.sleep(1.0)
         while True:
             if time.time() > deadline:
@@ -262,10 +266,20 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
                 return
             if screen.get("reason") not in ("idle", "partial", "refreshing"):
                 continue
-            busy = _busy(screen)
-            if not busy:
-                await _finish(job_id, terminal_id, anchor, "succeeded")
-                return
+            if not _busy(screen):
+                busy_since = None
+                if not _own_tasks(screen):
+                    await _finish(job_id, terminal_id, anchor, "succeeded")
+                    return
+                waiting_since = waiting_since or time.time()
+                if time.time() - waiting_since >= OWN_TASKS_SECONDS:
+                    await _finish(job_id, terminal_id, anchor, "succeeded",
+                                  note=f"它放在自己后台的命令 {OWN_TASKS_SECONDS // 60} 分钟还没结束（也可能是一直运行的服务），"
+                                       f"先不等了；之后的进展用 terminal read id={terminal_id} 看。")
+                    return
+                await asyncio.sleep(2)  # 画面一直不动，wait 会马上返回
+                continue
+            waiting_since = None
             if screen.get("reason") == "idle":
                 busy_since = busy_since or time.time()
                 if time.time() - busy_since >= STUCK_SECONDS:
@@ -287,6 +301,12 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
 def _busy(screen: Dict[str, Any]) -> bool:
     lines = [str(line) for line in screen.get("lines") or []]
     return bool(BUSY.search("\n".join(lines))) or any(SPINNER.match(text) for text in (str(screen.get("title") or ""), *lines))
+
+
+def _own_tasks(screen: Dict[str, Any]) -> bool:
+    """The tool is waiting for a command it put in its own background (only the status bar counts)."""
+    shown = [str(line) for line in screen.get("lines") or [] if str(line).strip()]
+    return bool(shown and OWN_TASKS.search(shown[-1]))
 
 
 async def _press(terminal_id: str, key: str) -> None:

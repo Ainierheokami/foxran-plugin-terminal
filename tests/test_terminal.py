@@ -679,6 +679,41 @@ def test_busy_from_the_screen_or_the_title():
     assert not busy({"lines": [], "title": "✳ Claude Code"}) and not busy({"lines": None, "title": None})
 
 
+AGY_IDLE = "? for shortcuts                    auto · Gemini Hydrogen · medium"
+
+
+def test_a_command_in_the_tools_own_background_is_not_the_end_of_the_turn(monkeypatch):
+    """2026-12-21: agy put a download in its background, the turn was called done, its final report was never seen."""
+    waiting = {"reason": "idle", "lines": ["  待下载完成后继续", ">", AGY_IDLE + " · 1 task(s) · /tasks"]}
+    working = {"reason": "idle", "lines": ["⡿  Updating config", "esc to cancel     auto · medium"]}
+    done = {"reason": "idle", "lines": ["  说明：状态栏的 · 1 task(s) · /tasks 没了", ">", AGY_IDLE]}
+    assert runner_mod._own_tasks(waiting) and not runner_mod._own_tasks(done) and not runner_mod._own_tasks({"lines": None})
+
+    def run(screens, limit=1800):
+        seen, ended, real_sleep = [], [], asyncio.sleep
+
+        async def fake_request(method, path, **kw):
+            seen.append(path)
+            return screens[min(len(seen), len(screens)) - 1]
+
+        async def fake_finish(job_id, terminal_id, anchor, state, *, exit_code=None, note=""):
+            ended.append((state, note))
+
+        jobs = SimpleNamespace(get=lambda _: {"started_at": runner_mod.time.time(), "max_seconds": 3600})
+        monkeypatch.setattr(runner_mod, "_jobs", lambda: jobs)
+        monkeypatch.setattr(runner_mod, "_finish", fake_finish)
+        monkeypatch.setattr(runner_mod, "OWN_TASKS_SECONDS", limit)
+        monkeypatch.setattr(service_mod, "request", fake_request)
+        monkeypatch.setattr(runner_mod.asyncio, "sleep", lambda _: real_sleep(0))
+        asyncio.run(asyncio.wait_for(runner_mod._run("j", "t1", 0, 2), 10))
+        monkeypatch.undo()
+        return len(seen), ended
+
+    assert run([waiting, waiting, working, waiting, done]) == (5, [("succeeded", "")])
+    count, [(state, note)] = run([waiting], limit=0)
+    assert count == 1 and state == "succeeded" and "terminal read id=t1" in note, "a dev server never ends"
+
+
 def _output_of(monkeypatch, screen, anchor, echo):
     async def fake_request(method, path, params=None, **kw):
         want = int((params or {}).get("history") or 0)
