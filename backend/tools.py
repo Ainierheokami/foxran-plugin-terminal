@@ -201,6 +201,19 @@ def render(info: Dict[str, Any], screen: Dict[str, Any], *, reason: str = "", pa
     return "\n".join(out)
 
 
+def _require_admin(session_ctx: Any) -> None:
+    """Terminals on the host or an SSH target, and coding tools anywhere, are for superadmins only.
+
+    开终端时查过一次不够：终端一直开着，之后群里谁说话都可能让她往里输入，完全访问时也没有审批拦。
+    """
+    from app.projects.access import is_superadmin, refuse
+
+    if getattr(session_ctx, "is_subagent", False):
+        raise LocationError("子代理不能使用宿主机、SSH 和编程工具的终端。")
+    if not is_superadmin(session_ctx):
+        raise LocationError(refuse(session_ctx, "只有超管可以使用宿主机、SSH 和编程工具的终端。"))
+
+
 async def _owned(session_ctx: Any, terminal_id: str) -> Dict[str, Any]:
     if not terminal_id:
         raise LocationError("要填终端 id（open 时返回的；不记得就用 list 看）")
@@ -208,6 +221,9 @@ async def _owned(session_ctx: Any, terminal_id: str) -> Dict[str, Any]:
     owner = str((info.get("meta") or {}).get("session_id") or "")
     if owner != _session_id(session_ctx):
         raise LocationError(f"终端 {terminal_id} 不是这个会话的，不能操作")
+    meta = info.get("meta") or {}
+    if meta.get("kind") != "sandbox" or meta.get("coding"):
+        _require_admin(session_ctx)
     if info.get("exited"):
         from . import coding
 
@@ -447,6 +463,7 @@ class TerminalTool(BaseTool):
     async def _open_coding(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
         from . import coding
 
+        _require_admin(session_ctx)
         session_id = _session_id(session_ctx)
         live = await coding.live_terminal(session_id, args.coding.strip())
         if live is not None:

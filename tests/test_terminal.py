@@ -232,7 +232,7 @@ def test_tool_end_to_end(foxterm, project):
 
     failed = _run(tool, ctx, action="send", id=terminal_id, text="sleep 2; (exit 3)\n")
     assert "命令已结束（退出码 3）" in failed.data
-    assert failed.data.rstrip().endswith("# █\n```")  # the prompt is back on screen
+    assert failed.data.rstrip().endswith(("# █\n```", "$ █\n```"))  # the prompt is back on screen
 
     # a command waiting for input comes back without waiting for the whole timeout
     asked = _run(tool, ctx, action="send", id=terminal_id, text="read -p '继续吗？[y/N] ' x; echo got-$x\n", timeout=20)
@@ -629,9 +629,49 @@ def test_coding_turns_run_in_the_tools_own_interface(foxterm, project, conversat
             last, _ = await turn("quit")
             job, text = await finished(last)
             assert job["state"] == "failed" and job["exit_code"] == 3 and "退出码 3" in text, (job, text)
+            for _ in range(30):  # cleared just after the job is marked finished
+                if not conversations.get("webui:c1", "fix-bug").get("terminal_id"):
+                    break
+                await asyncio.sleep(0.1)
             assert not conversations.get("webui:c1", "fix-bug").get("terminal_id")
         finally:
             runner_mod.unregister()
 
     service_mod._client = None
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("meta, guarded", [
+    ({"kind": "project"}, True), ({"kind": "ssh"}, True), ({"kind": "project", "coding": {"name": "fix"}}, True),
+    ({"kind": "sandbox"}, False),
+])
+def test_only_admins_may_touch_an_open_host_terminal(monkeypatch, meta, guarded):
+    """The admin opened it, but anyone in the group can speak next; "full" approval would not stop them."""
+    from app.projects import access
+
+    sent = []
+
+    async def fake_request(method, path, **kw):
+        sent.append((method, path))
+        return {"id": "t1", "meta": {"session_id": "qq:g1", **meta}, "lines": ["$ "], "cursor": {"row": 0, "col": 2}}
+
+    admin = {"value": False}
+    monkeypatch.setattr(service_mod, "request", fake_request)
+    monkeypatch.setattr(access, "is_superadmin", lambda ctx: admin["value"])
+    ctx = SimpleNamespace(session_id="qq:g1", platform="qq", session_notes={})
+    tool = tools_mod.TerminalTool()
+
+    for action in ("send", "read", "wait", "resize", "close"):
+        sent.clear()
+        result = _run(tool, ctx, action=action, id="t1", text="rm -rf x\n" if action == "send" else "", cols=80, rows=24)
+        if guarded:
+            assert not result.success and "只有超管" in result.error and sent == [("GET", "/sessions/t1")], action
+        else:
+            assert "只有超管" not in str(result.error), action
+    opened = _run(tool, ctx, action="open", coding="fix")
+    assert not opened.success and "只有超管" in opened.error
+
+    admin["value"] = True
+    assert "只有超管" not in str(_run(tool, ctx, action="read", id="t1").error)
+    ctx.is_subagent = True
+    assert not guarded or "子代理" in _run(tool, ctx, action="read", id="t1").error
