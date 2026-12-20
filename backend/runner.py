@@ -31,8 +31,9 @@ logger = setup_logger(__name__)
 NAME = "terminal"
 # Claude Code / Codex 干活时底部有这行；问确认时是 "Esc to cancel"，不算在忙
 BUSY = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.IGNORECASE)
-# 干活时标题栏开头有个转圈的点阵字符；屏幕上的提示偶尔被重画盖掉时靠它
-TITLE_SPINNER = re.compile(r"^\s*[\u2801-\u28ff]")
+# 干活时的转圈点阵字符：codex 在标题栏开头，agy 在屏幕上某一行开头（它底部写的是 "esc to cancel"，
+# 和 Claude Code 问确认时一样，不能当忙碌标志）
+SPINNER = re.compile(r"^\s*[\u2801-\u28ff](\s|$)")
 # 第一次在某个目录里启动时问要不要信任它
 TRUST = re.compile(r"do you trust the (files|contents)|trust this folder|project you created or one you trust", re.IGNORECASE)
 # 选中的那一项（"> Yes, I trust this folder"、"❯ 1. Yes, proceed"）
@@ -283,7 +284,8 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
 
 
 def _busy(screen: Dict[str, Any]) -> bool:
-    return bool(BUSY.search("\n".join(screen.get("lines") or [])) or TITLE_SPINNER.match(str(screen.get("title") or "")))
+    lines = [str(line) for line in screen.get("lines") or []]
+    return bool(BUSY.search("\n".join(lines))) or any(SPINNER.match(text) for text in (str(screen.get("title") or ""), *lines))
 
 
 async def _press(terminal_id: str, key: str) -> None:

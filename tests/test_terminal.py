@@ -656,6 +656,8 @@ def test_busy_from_the_screen_or_the_title():
     busy = runner_mod._busy
     assert busy({"lines": ["• Working (2s • esc to interrupt)"], "title": "fix | app"})
     assert busy({"lines": ["› Ask Codex to do anything"], "title": "⠦ 写文件 | app"})
+    assert busy({"lines": ["> 写文件", "⡿  Target file generation requires…", "esc to cancel"], "title": ""})
+    assert not busy({"lines": ["> 写文件", "好了", "? for shortcuts"], "title": "agy"})
     assert not busy({"lines": ["› Ask Codex to do anything"], "title": "写文件 | app"})
     assert not busy({"lines": [], "title": "✳ Claude Code"}) and not busy({"lines": None, "title": None})
 
