@@ -65,6 +65,10 @@ PROGRESS_EVERY = 10          # 秒：运行中把当前画面记到任务上，�
 PROGRESS_CHARS = 1500
 
 OWN_TASKS_NOTE = "还没全部做完：它有命令在自己后台跑。有新进展或者命令结束时系统会再唤醒你，不用反复查。"
+# 停下的画面原样交出去时她常替工具补结果（只说了“放到后台了”，她报“构建成功、产物在 dist/”）。
+# 生产真实请求回放：这句放在画面后面，6 次里编结果从 2 次降到 1 次（旧的“成功”标签下从 6 次降到 2 次）。
+STOPPED_NOTE = ("界面停下来等输入了，这一轮到此为止。上面画面里写了什么就报什么：它说刚开始、放到后台、稍后再看的事还没有结果，"
+                "不要替它补结果；它之后有新内容，系统会再唤醒你。")
 OWN_TASKS_ENDED = "它放在后台的命令结束了，但它停着没有接着干。要它看结果、继续做，就用 coding_agent send 告诉它。"
 
 _watchers: Dict[str, asyncio.Task] = {}
@@ -361,7 +365,7 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
                         continue
                     await _finish(job_id, terminal_id, anchor, "succeeded", note=PARTIAL_NOTE)
                     return
-                await _finish(job_id, terminal_id, anchor, "succeeded", note=OWN_TASKS_NOTE if _own_tasks(screen) else "")
+                await _finish(job_id, terminal_id, anchor, "succeeded", note=OWN_TASKS_NOTE if _own_tasks(screen) else STOPPED_NOTE)
                 return
             if screen.get("reason") == "idle":
                 busy_since = busy_since or time.time()
