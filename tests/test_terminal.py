@@ -1084,6 +1084,17 @@ read -p '> ' line
             cancelled = await tool.execute(session_ctx=ctx, action="wait", id=sid, background=True)
             watch.cancel(jobs.get(cancelled.data["job_id"]))
             assert (await until_done(cancelled.data["job_id"]))["state"] == "cancelled"
+            assert not jobs.get(cancelled.data["job_id"])["meta"].get("quiet_end"), "her cancel is reported"
+
+            # 后台盯着的时候她自己又往里输入：不再盯，也不为这件事唤醒她
+            watched = await tool.execute(session_ctx=ctx, action="wait", id=sid, background=True)
+            await asyncio.sleep(0.3)
+            await tool.execute(session_ctx=ctx, action="send", id=sid, keys=["C-c"])
+            ended = jobs.get(watched.data["job_id"])
+            assert ended["state"] == "cancelled" and ended["meta"]["quiet_end"]
+            watched = await tool.execute(session_ctx=ctx, action="wait", id=sid, background=True)
+            await tool.execute(session_ctx=ctx, action="close", id=sid)
+            assert jobs.get(watched.data["job_id"])["meta"]["quiet_end"] == "终端被她关掉了"
         finally:
             watch.unregister()
 

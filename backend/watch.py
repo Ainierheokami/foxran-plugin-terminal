@@ -81,6 +81,28 @@ def typed(terminal_id: str) -> None:
     _last_input[terminal_id] = time.time()
 
 
+async def end_quietly(terminal_id: str, session_id: str, why: str) -> None:
+    """She is working the terminal herself (typed into it, closed it): stop watching, no wake for it."""
+    job = running_for(terminal_id, session_id)
+    if job is None:
+        return
+    task = _tasks.pop(job["job_id"], None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task  # 等它真停下，免得它正在写的进度把下面的标记盖掉
+        except (asyncio.CancelledError, Exception):
+            pass
+    jobs = _jobs()
+    job = await asyncio.to_thread(jobs.get, job["job_id"])
+    if job.get("state") != "running":
+        return
+    await asyncio.to_thread(jobs.update, job["job_id"], meta={**(job.get("meta") or {}), "quiet_end": why})
+    await asyncio.to_thread(jobs.write_external, job["job_id"], f"（{why}，不再在后台盯着。）\n")
+    await asyncio.to_thread(jobs.finish_external, job["job_id"], "cancelled")
+    logger.info("[终端] %s：终端 %s 不再在后台盯着（任务 %s）", why, terminal_id, job["job_id"])
+
+
 def running_for(terminal_id: str, session_id: str) -> Optional[Dict[str, Any]]:
     for job in _jobs().running():
         if job.get("external") == OWNER and (job.get("meta") or {}).get("terminal_id") == terminal_id \

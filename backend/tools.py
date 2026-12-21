@@ -580,6 +580,7 @@ class TerminalTool(BaseTool):
         from . import watch
 
         watch.typed(args.id)
+        await watch.end_quietly(args.id, _session_id(session_ctx), "她自己接着往终端里输入了")
 
         command_mode = False
         submitted = _submitted_lines(args.text, args.keys, "")
@@ -737,6 +738,9 @@ class TerminalTool(BaseTool):
         info = await _owned(session_ctx, args.id)
         if held := _held(info):
             return _fail(kwargs, held)
+        from . import watch
+
+        await watch.end_quietly(args.id, _session_id(session_ctx), "终端被她关掉了")
         await service.request("DELETE", f"/sessions/{args.id}")
         _last_seen.pop(args.id, None)
         if (info.get("meta") or {}).get("kind") == "sandbox":
