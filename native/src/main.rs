@@ -278,7 +278,7 @@ async fn input(State(app): State<Shared>, Path(id): Path<String>, Json(body): Js
         }
     }
     let waiter = match body.wait {
-        Some(spec) => match Waiter::new(&s, spec) {
+        Some(spec) => match Waiter::new(&s, spec, true) {
             Ok(w) => Some(w),
             Err(r) => return r,
         },
@@ -369,7 +369,7 @@ fn searchable(s: &Session, after: Option<i64>) -> String {
     let history = alacritty_terminal::grid::Dimensions::history_size(emu.term.grid()) as i64;
     let mut lines = screen::history_lines(&emu.term, 300);
     let first_abs = history - lines.len() as i64;
-    lines.extend(screen::visible_lines(&emu.term));
+    lines.extend(screen::visible_lines_to_cursor(&emu.term));
     match after {
         Some(anchor) => {
             let skip = (anchor + 1 - first_abs).max(0) as usize;
@@ -385,8 +385,8 @@ fn searchable(s: &Session, after: Option<i64>) -> String {
 /// clock), or, for a full-screen program that keeps redrawing, a pause after a redraw.
 struct Waiter {
     pattern: Option<regex::Regex>,
-    /// Main screen: search below this line. Alternate screen (full-screen program): None, and a
-    /// match means the pattern now occurs more often than ``baseline``.
+    /// Main screen: search below this line. Alternate screen (full-screen program): None. A match
+    /// means the pattern now occurs more often than ``baseline`` (what was there when waiting began).
     after: Option<i64>,
     anchor: i64,
     baseline: usize,
@@ -403,9 +403,12 @@ struct Waiter {
 }
 
 /// Rows that changed in the last ``window`` (and since the wait began), with how often they changed.
+/// Rows that keep changing: changed more than once since the wait began and again within the
+/// last half window. A row redrawn a couple of times and then left alone (a fresh shell drawing
+/// its prompt) is not moving: the screen is just about to settle.
 fn moving_rows(emu: &session::Emu, since: Instant, window: Duration, base: &[u32]) -> Vec<(usize, u32)> {
     let now = Instant::now();
-    let from = since.max(now.checked_sub(window).unwrap_or(since));
+    let from = since.max(now.checked_sub(window / 2).unwrap_or(since));
     emu.row_changed
         .iter()
         .enumerate()
@@ -415,7 +418,10 @@ fn moving_rows(emu: &session::Emu, since: Instant, window: Duration, base: &[u32
 }
 
 impl Waiter {
-    fn new(s: &Session, body: WaitBody) -> Result<Waiter, Response> {
+    /// ``typing``: the wait follows input just sent, whose echo lands on the cursor's line, so only
+    /// lines below it count. A plain wait counts the cursor's line too (a command started earlier
+    /// prints there next), against what it already shows.
+    fn new(s: &Session, body: WaitBody, typing: bool) -> Result<Waiter, Response> {
         let compile = |p: &str, what: &str| -> Result<regex::Regex, Response> {
             // Multi-line: ^ and $ mean the start and end of a screen line
             regex::Regex::new(&format!("(?m){p}"))
@@ -430,10 +436,14 @@ impl Waiter {
             None => None,
         };
         let (anchor, alt) = cursor_anchor(s);
-        let after = if alt { None } else { Some(anchor) };
-        let baseline = match (&pattern, after) {
-            (Some(re), None) => re.find_iter(&searchable(s, None)).count(),
-            _ => 0,
+        let after = match (alt, typing) {
+            (true, _) => None,
+            (false, true) => Some(anchor),
+            (false, false) => Some(anchor - 1),
+        };
+        let baseline = match (&pattern, alt, typing) {
+            (Some(_), false, true) | (None, _, _) => 0,
+            (Some(re), _, _) => re.find_iter(&searchable(s, after)).count(),
         };
         let (commands_base, changes_base) = {
             let emu = s.emu.lock().unwrap();
@@ -581,7 +591,7 @@ async fn wait(State(app): State<Shared>, Path(id): Path<String>, Json(body): Jso
         Ok(s) => s,
         Err(r) => return r,
     };
-    match Waiter::new(&s, body) {
+    match Waiter::new(&s, body, false) {
         Ok(w) => Json(w.run(&s).await).into_response(),
         Err(r) => r,
     }

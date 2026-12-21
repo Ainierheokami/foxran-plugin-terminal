@@ -10,10 +10,20 @@ use alacritty_terminal::event::EventListener;
 
 /// Text of one grid line, wide-char spacers skipped, trailing blanks trimmed.
 fn line_text<T: EventListener>(term: &Term<T>, line: i32) -> String {
+    line_text_keeping(term, line, 0)
+}
+
+/// Like [`line_text`], but blanks before column ``keep`` stay (the cursor's line: a prompt ends
+/// in "$ " and the cursor sits after the space).
+fn line_text_keeping<T: EventListener>(term: &Term<T>, line: i32, keep: usize) -> String {
     let grid = term.grid();
     let row = &grid[Line(line)];
     let mut out = String::with_capacity(grid.columns());
+    let mut kept = 0;
     for col in 0..grid.columns() {
+        if col == keep {
+            kept = out.len();
+        }
         let cell = &row[Column(col)];
         if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             continue;
@@ -23,7 +33,10 @@ fn line_text<T: EventListener>(term: &Term<T>, line: i32) -> String {
             out.extend(extra.iter());
         }
     }
-    let trimmed = out.trim_end().len();
+    if keep >= grid.columns() {
+        kept = out.len();
+    }
+    let trimmed = out.trim_end().len().max(kept);
     out.truncate(trimmed);
     out
 }
@@ -31,6 +44,16 @@ fn line_text<T: EventListener>(term: &Term<T>, line: i32) -> String {
 pub fn visible_lines<T: EventListener>(term: &Term<T>) -> Vec<String> {
     let rows = term.grid().screen_lines() as i32;
     (0..rows).map(|line| line_text(term, line)).collect()
+}
+
+/// [`visible_lines`] with the cursor's line kept up to the cursor: what a pattern is matched
+/// against, so "[$#] $" finds a prompt that ends in a space.
+pub fn visible_lines_to_cursor<T: EventListener>(term: &Term<T>) -> Vec<String> {
+    let rows = term.grid().screen_lines() as i32;
+    let point = term.grid().cursor.point;
+    (0..rows)
+        .map(|line| if line == point.line.0 { line_text_keeping(term, line, point.column.0) } else { line_text(term, line) })
+        .collect()
 }
 
 /// Up to ``count`` scrollback lines just above the screen, oldest first.

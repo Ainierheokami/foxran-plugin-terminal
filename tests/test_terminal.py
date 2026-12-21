@@ -525,7 +525,7 @@ def test_coding_conversation_in_terminal(foxterm, project, conversations):
     ctx = SimpleNamespace(session_id="webui:c1", platform="webui")
     opened = _run(tool, ctx, action="open", coding="fix-bug")
     assert opened.success, opened.error
-    assert "--resume abc-123" in opened.data
+    assert "--resume abc-123" in " ".join(opened.data.split()), "the screen may wrap the long command line"
     assert "FAKE-CLAUDE args: --permission-mode" in opened.data  # 会话是完全访问：接管时也是
     terminal_id = opened.metadata["terminal_id"]
     held = conversations.get("webui:c1", "fix-bug")["held_by"]
@@ -1154,6 +1154,26 @@ def test_waiting_for_text_that_never_comes_returns_once_the_screen_stands_still(
                 await asyncio.sleep(0.1)
             log = jobs.read(ran.data["job_id"], 0, True)[0]
             assert "Continue? (y/n)" in log and "还没出现" in log, log
+
+            # 提示符以空格结尾（"$ "），光标停在空格后：等 "[$#] $" 前台后台都要等得到
+            fresh = await tool.execute(session_ctx=ctx, action="open")
+            assert fresh.success and "还在动" not in fresh.data, fresh.data
+            fid = fresh.metadata["terminal_id"]
+            fg = await tool.execute(session_ctx=ctx, action="send", id=fid, text="sleep 1; echo hi\n",
+                                    wait_for=r"[$#] $", timeout=20)
+            assert "出现了「[$#] $」" in fg.data and "hi" in fg.data, fg.data
+            await tool.execute(session_ctx=ctx, action="send", id=fid, text="sleep 1; echo READY-FG\n", wait=False)
+            waited_fg = await tool.execute(session_ctx=ctx, action="wait", id=fid, wait_for="^READY-FG", timeout=20)
+            assert "出现了「^READY-FG」" in waited_fg.data, waited_fg.data
+            bg_prompt = await tool.execute(session_ctx=ctx, action="send", id=fid, text="sleep 2; echo there\n",
+                                           wait_for=r"[$#] $", background=True)
+            await asyncio.sleep(1)
+            assert jobs.get(bg_prompt.data["job_id"])["state"] == "running", "the old prompt line is not a match"
+            for _ in range(100):
+                if jobs.get(bg_prompt.data["job_id"])["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            assert "要等的内容出现了" in jobs.read(bg_prompt.data["job_id"], 0, True)[0]
         finally:
             watch.unregister()
 

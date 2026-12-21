@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from app.logger import setup_logger
 
@@ -121,7 +121,7 @@ def _limits(timeout: Optional[int]) -> tuple[float, int]:
 
 async def begin(session_id: str, info: Dict[str, Any], screen: Dict[str, Any], *, display: str,
                 busy: str = "", until: str = "", idle_ms: Optional[int] = None, timeout: Optional[int] = None,
-                command: bool = False, typed_text: str = "") -> Dict[str, Any]:
+                command: bool = False, typing: bool = True) -> Dict[str, Any]:
     """Create the job (before the input is sent, so nothing is missed); :func:`start` begins watching."""
     for name, pattern in (("busy", busy), ("wait_for", until)):
         if pattern:
@@ -132,14 +132,13 @@ async def begin(session_id: str, info: Dict[str, Any], screen: Dict[str, Any], *
     max_seconds, max_running = _limits(timeout)
     meta = info.get("meta") or {}
     anchor = runner._anchor(screen)
+    # 等的字在哪找（同前台等待）：刚输入的，光标那行是她敲的命令，只看下面；单纯等的，光标那行也算，
+    # 跟开始时已有的比；全屏界面看整屏，跟开始时比
+    after = anchor if typing else anchor - 1
     seen = 0
-    if until:
-        # 只算新出现的：开始时画面上已有的、她自己敲进去的那几处不算
-        try:
-            seen = _count(until, await runner._output(info["id"], anchor)) + _count(until, typed_text)
-        except service.TerminalServiceError:
-            seen = _count(until, typed_text)
-    rules = {"busy": busy, "until": until, "until_seen": seen,
+    if until and (screen.get("alt_screen") or not typing):
+        seen = _count(until, _text_after(screen, after))
+    rules = {"busy": busy, "until": until, "until_after": after, "until_seen": seen,
              "settle_ms": max(MIN_SETTLE_MS, int(idle_ms or DEFAULT_SETTLE_MS)), "command": command}
     return await asyncio.to_thread(
         _jobs().start_external, owner=OWNER, session_id=session_id, kind="terminal", display=display,
@@ -165,6 +164,44 @@ def _matches(pattern: str, text: str) -> bool:
 
 def _count(pattern: str, text: str) -> int:
     return len(re.findall(pattern, text, re.MULTILINE)) if pattern and text else 0
+
+
+def _lines_to_cursor(screen: Dict[str, Any]) -> List[str]:
+    """Screen lines with the cursor's line kept up to the cursor (a prompt ends in "$ ")."""
+    from .tools import _wide
+
+    lines = list(screen.get("lines") or [])
+    cursor = screen.get("cursor") or {}
+    row, col = int(cursor.get("row", -1)), int(cursor.get("col", 0))
+    if 0 <= row < len(lines):
+        width = sum(2 if _wide(ch) else 1 for ch in lines[row])
+        if width < col:
+            lines[row] += " " * (col - width)
+    return lines
+
+
+def _text_after(screen: Dict[str, Any], after: int) -> str:
+    lines = _lines_to_cursor(screen)
+    if screen.get("alt_screen"):
+        return "\n".join(lines)
+    size = int(screen.get("history_size") or 0)
+    history = list(screen.get("history") or [])
+    first = size - len(history)
+    numbered = [(first + i, line) for i, line in enumerate(history)] + [(size + i, line) for i, line in enumerate(lines)]
+    return "\n".join(line for at, line in numbered if at > after)
+
+
+async def _until_text(terminal_id: str, anchor: int) -> str:
+    """Where the awaited text is looked for, as the foreground wait does: on the main screen only below
+    the line the input was typed on (her own command line is not a match); for a full-screen program
+    the whole screen, compared with the count when watching began."""
+    now = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": 0})
+    size = int(now.get("history_size") or 0)
+    want = 0 if now.get("alt_screen") else max(0, min(size - anchor, size, runner.OUTPUT_HISTORY_CAP))
+    screen = now
+    if want:
+        screen = await service.request("GET", f"/sessions/{terminal_id}/screen", params={"history": want})
+    return _text_after(screen, anchor)
 
 
 def _screen_body(screen: Dict[str, Any]) -> str:
@@ -208,7 +245,8 @@ async def _run(job_id: str) -> None:
                 await _finish(job_id, "succeeded" if code in (0, None) else "failed", exit_code=code,
                               note=EXITED_NOTE.format(code=code))
                 return
-            if rules.get("until") and _count(rules["until"], await runner._output(terminal_id, anchor)) > int(rules.get("until_seen") or 0):
+            until_after = int(rules.get("until_after", anchor))
+            if rules.get("until") and _count(rules["until"], await _until_text(terminal_id, until_after)) > int(rules.get("until_seen") or 0):
                 await _finish(job_id, "succeeded", note=FOUND_NOTE)
                 return
             still = int(screen.get("unchanged_ms") or 0) / 1000
