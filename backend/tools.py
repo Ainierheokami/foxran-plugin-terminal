@@ -631,7 +631,8 @@ class TerminalTool(BaseTool):
         command_mode = bool(submitted) and _is_shell(meta) and shell.at_prompt(meta, before)
         shown = args.text.strip() or " ".join(str(k) for k in args.keys)
         job = await watch.begin(session_id, info, before, display=f"终端 {args.id}：{shown[:200]}", busy=args.busy,
-                                until=args.wait_for, idle_ms=args.idle_ms, timeout=args.timeout, command=command_mode)
+                                until=args.wait_for, idle_ms=args.idle_ms, timeout=args.timeout, command=command_mode,
+                                typed_text=args.text)
         items: List[Dict[str, Any]] = []
         if args.text:
             items.append({"text": args.text, "paste": args.paste})

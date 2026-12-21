@@ -31,7 +31,7 @@ DEFAULT_SETTLE_MS = 5000
 MIN_SETTLE_MS = 2000
 FOLLOW_UPS = 2               # 停下后又有新内容，最多再唤醒几次
 FOLLOW_UP_WINDOW = 1800      # 秒：停下后多久以内的新内容还算这件事的
-UNTIL_STALL_SECONDS = 60     # 等某段文字：画面停这么久、看不出在忙，就先回来说没等到
+UNTIL_STALL_SECONDS = 60     # 画面停这么久、看不出在忙（等的字没出来 / 命令没结束），就先回来
 STARTING_GRACE = 30          # 秒：任务建好、还没开始盯的这段时间，重启接回时不当丢失
 
 STOPPED_NOTE = ("画面停下来了（{seconds} 秒没变，看不出还在忙）。上面是从你发送那里开始的画面：看清它是做完了、"
@@ -99,7 +99,7 @@ def _limits(timeout: Optional[int]) -> tuple[float, int]:
 
 async def begin(session_id: str, info: Dict[str, Any], screen: Dict[str, Any], *, display: str,
                 busy: str = "", until: str = "", idle_ms: Optional[int] = None, timeout: Optional[int] = None,
-                command: bool = False) -> Dict[str, Any]:
+                command: bool = False, typed_text: str = "") -> Dict[str, Any]:
     """Create the job (before the input is sent, so nothing is missed); :func:`start` begins watching."""
     for name, pattern in (("busy", busy), ("wait_for", until)):
         if pattern:
@@ -109,13 +109,21 @@ async def begin(session_id: str, info: Dict[str, Any], screen: Dict[str, Any], *
                 raise ValueError(f"{name} 不是有效的正则：{exc}") from exc
     max_seconds, max_running = _limits(timeout)
     meta = info.get("meta") or {}
-    rules = {"busy": busy, "until": until, "settle_ms": max(MIN_SETTLE_MS, int(idle_ms or DEFAULT_SETTLE_MS)),
-             "command": command}
+    anchor = runner._anchor(screen)
+    seen = 0
+    if until:
+        # 只算新出现的：开始时画面上已有的、她自己敲进去的那几处不算
+        try:
+            seen = _count(until, await runner._output(info["id"], anchor)) + _count(until, typed_text)
+        except service.TerminalServiceError:
+            seen = _count(until, typed_text)
+    rules = {"busy": busy, "until": until, "until_seen": seen,
+             "settle_ms": max(MIN_SETTLE_MS, int(idle_ms or DEFAULT_SETTLE_MS)), "command": command}
     return await asyncio.to_thread(
         _jobs().start_external, owner=OWNER, session_id=session_id, kind="terminal", display=display,
         location_label=str(meta.get("place") or "终端"), max_seconds=max_seconds, max_running=max_running,
         target=str(meta.get("target") or ""),
-        meta={"terminal_id": info["id"], "anchor": runner._anchor(screen), "rules": rules,
+        meta={"terminal_id": info["id"], "anchor": anchor, "rules": rules,
               "follow_ups": 0},
     )
 
@@ -131,6 +139,10 @@ def start(job_id: str) -> None:
 
 def _matches(pattern: str, text: str) -> bool:
     return bool(pattern) and re.search(pattern, text, re.MULTILINE) is not None
+
+
+def _count(pattern: str, text: str) -> int:
+    return len(re.findall(pattern, text, re.MULTILINE)) if pattern and text else 0
 
 
 def _screen_body(screen: Dict[str, Any]) -> str:
@@ -154,7 +166,7 @@ async def _run(job_id: str) -> None:
             if time.time() > deadline:
                 await _finish(job_id, "timed_out", note=TIMED_OUT_NOTE)
                 return
-            body: Dict[str, Any] = {"idle_ms": settle_ms, "timeout_ms": 30_000}
+            body: Dict[str, Any] = {"idle_ms": settle_ms, "timeout_ms": 15_000}
             if rules.get("command"):
                 body.update({"until_command": True, "commands": 1, "prompt": tmeta.get("prompt_regex") or None,
                              "command_idle_ms": runner.STUCK_SECONDS * 1000})
@@ -174,7 +186,7 @@ async def _run(job_id: str) -> None:
                 await _finish(job_id, "succeeded" if code in (0, None) else "failed", exit_code=code,
                               note=EXITED_NOTE.format(code=code))
                 return
-            if rules.get("until") and _matches(rules["until"], await runner._output(terminal_id, anchor)):
+            if rules.get("until") and _count(rules["until"], await runner._output(terminal_id, anchor)) > int(rules.get("until_seen") or 0):
                 await _finish(job_id, "succeeded", note=FOUND_NOTE)
                 return
             still = int(screen.get("unchanged_ms") or 0) / 1000
@@ -189,8 +201,16 @@ async def _run(job_id: str) -> None:
                     # 两次等待之间就结束了，这次没看到结束标记
                     await _finish(job_id, "succeeded", note=COMMAND_NOTE.format(code="未知"))
                     return
-                if still >= runner.STUCK_SECONDS:
-                    await _finish(job_id, "succeeded", note=SILENT_NOTE.format(seconds=int(still)))
+                # 命令没结束、画面停着：看着在忙（转圈）的多等，不像在忙的多半在等输入
+                busy = runner._busy(screen) or _matches(str(rules.get("busy") or ""), _screen_body(screen))
+                if still >= (runner.STUCK_SECONDS if busy else UNTIL_STALL_SECONDS):
+                    if busy:
+                        note = STUCK_NOTE.format(seconds=int(still))
+                    elif rules.get("until"):
+                        note = NOT_FOUND_NOTE.format(seconds=int(still), pattern=rules["until"])
+                    else:
+                        note = SILENT_NOTE.format(seconds=int(still))
+                    await _finish(job_id, "succeeded", note=note)
                     return
                 continue
             if reason != "partial":

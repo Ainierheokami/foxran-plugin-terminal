@@ -1120,11 +1120,29 @@ def test_waiting_for_text_that_never_comes_returns_once_the_screen_stands_still(
                                        wait_for="^got y", timeout=30)
             assert "got y" in found.data and "还没出现" not in found.data
             bg_wait = await tool.execute(session_ctx=ctx, action="wait", id=tid, wait_for="^never", background=True)
+            assert bg_wait.success, bg_wait.error
             for _ in range(200):
                 if jobs.get(bg_wait.data["job_id"])["state"] != "running":
                     break
                 await asyncio.sleep(0.1)
             assert "还没出现" in jobs.read(bg_wait.data["job_id"], 0, True)[0]
+
+            # 在 shell 里跑的程序（等 shell 命令结束的方式盯）：她敲的命令里本来就有要等的字，不能当成等到了；
+            # 停在问题上不像在忙，也要先回来
+            shell = await tool.execute(session_ctx=ctx, action="open")
+            sid = shell.metadata["terminal_id"]
+            ran = await tool.execute(session_ctx=ctx, action="send", id=sid, text="./asker all\n", wait_for="all",
+                                     background=True)
+            assert ran.success, ran.error
+            assert jobs.get(ran.data["job_id"])["meta"]["rules"]["command"] is True
+            await asyncio.sleep(1.5)
+            assert jobs.get(ran.data["job_id"])["state"] == "running", "the typed command line is not a match"
+            for _ in range(250):
+                if jobs.get(ran.data["job_id"])["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            log = jobs.read(ran.data["job_id"], 0, True)[0]
+            assert "Continue? (y/n)" in log and "还没出现" in log, log
         finally:
             watch.unregister()
 
