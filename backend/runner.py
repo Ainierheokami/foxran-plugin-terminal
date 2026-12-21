@@ -52,13 +52,17 @@ TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.M
 AUTO_TRUST_DRIVERS = ("claude", "agy")
 # 刚打开就停在全屏界面上、光标藏着：还没到输入框（agy 有新版本后第一次运行时的“条款与数据使用”页就是这样）。
 # agy 等输入时在主屏、光标可见（2026-12-21 生产实测）；别的工具的界面没核实过，先只对它判
-SETUP_SCREEN_DRIVERS = ("agy",)
 STARTUP_SETTLE_SECONDS = 20  # 刚打开时有启动动画、像在忙：最多等这么久再下结论
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
+PARTIAL_SECONDS = 60        # 认不出忙碌提示、只有一两行一直在变（转圈、计时）：再等这么久没别的变化才当停下
+PARTIAL_NOTE = ("画面上还有一两行一直在变（像转圈或计时），认不出它是不是还在干活，先按停下处理。"
+                "看上面的内容判断，没写出结果的不要说做完；它要是还在做，做完系统会再唤醒你。")
 OWN_TASKS_SECONDS = 600     # 还有自己后台的命令时，画面这么久没动才把新内容报上去（命令可能是不会结束的服务）
 READY_TIMEOUT_MS = 45_000
 STARTING_SECONDS = 180      # 任务先建好、终端后打开：这段时间里没有终端 ID 是正常的
 OUTPUT_HISTORY_CAP = 3000
+PROGRESS_EVERY = 10          # 秒：运行中把当前画面记到任务上，最多这么频繁
+PROGRESS_CHARS = 1500
 
 OWN_TASKS_NOTE = "还没全部做完：它有命令在自己后台跑。有新进展或者命令结束时系统会再唤醒你，不用反复查。"
 OWN_TASKS_ENDED = "它放在后台的命令结束了，但它停着没有接着干。要它看结果、继续做，就用 coding_agent send 告诉它。"
@@ -66,6 +70,8 @@ OWN_TASKS_ENDED = "它放在后台的命令结束了，但它停着没有接着�
 _watchers: Dict[str, asyncio.Task] = {}
 _seen: Dict[str, int] = {}  # 终端 ID -> 已经看过的最后一次输出时间
 _asking: Dict[str, Dict[str, Any]] = {}  # 停在信任问题或启动界面上、还没开始第一轮的终端 -> 开它时的情况
+_progress: Dict[str, str] = {}      # 任务 ID -> 上次记到任务上的画面
+_progress_at: Dict[str, float] = {}
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
@@ -237,7 +243,8 @@ def _screen_text(screen: Dict[str, Any], limit: int = 1500) -> str:
 
 def _setup_screen(driver: str, screen: Dict[str, Any]) -> bool:
     cursor = screen.get("cursor") or {}
-    return driver in SETUP_SCREEN_DRIVERS and bool(screen.get("alt_screen")) and cursor.get("visible") is False
+    # 全屏界面又藏起了光标：选单、协议页（实测 codex 输入框也是全屏但光标可见，Claude Code 不用全屏）
+    return bool(screen.get("alt_screen")) and cursor.get("visible") is False
 
 
 def _not_at_input(driver: str, screen: Dict[str, Any]) -> bool:
@@ -308,6 +315,7 @@ def _watch(job_id: str, terminal_id: str, anchor: int, cfg: TerminalConfig) -> N
     task = asyncio.create_task(_run(job_id, terminal_id, anchor, cfg.coding_settle_seconds))
     _watchers[job_id] = task
     task.add_done_callback(lambda _: _watchers.pop(job_id, None) if _watchers.get(job_id) is task else None)
+    task.add_done_callback(lambda _: (_progress.pop(job_id, None), _progress_at.pop(job_id, None)))
 
 
 async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) -> None:
@@ -316,6 +324,7 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
         job = await asyncio.to_thread(jobs.get, job_id)
         deadline = float(job.get("started_at") or time.time()) + float(job.get("max_seconds") or 3600)
         busy_since: Optional[float] = None
+        partial: Optional[tuple] = None  # (开始时间, 除了一直在变的行以外的画面)
         await asyncio.sleep(1.0)
         while True:
             if time.time() > deadline:
@@ -332,14 +341,26 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
                 logger.warning("[终端] 等编程对话终端 %s 失败: %s", terminal_id, exc)
                 await asyncio.sleep(5)
                 continue
+            await _report_progress(job_id, screen)
             if screen.get("exited"):
                 code = screen.get("exit_code")
                 await _finish(job_id, terminal_id, anchor, "succeeded" if code in (0, None) else "failed",
                               exit_code=code, note=f"程序已退出（退出码 {code}），终端结束了；下一轮会重新打开。")
                 return
+            if screen.get("reason") != "partial":
+                partial = None
             if screen.get("reason") not in ("idle", "partial", "refreshing"):
                 continue
             if not _busy(screen):
+                if screen.get("reason") == "partial":
+                    # 别的工具的忙碌提示不一定认得：只剩转圈/计时在动时多等一会儿，其余内容有变化就重新算
+                    still = _still_part(screen)
+                    if partial is None or partial[1] != still:
+                        partial = (time.time(), still)
+                    if time.time() - partial[0] < PARTIAL_SECONDS:
+                        continue
+                    await _finish(job_id, terminal_id, anchor, "succeeded", note=PARTIAL_NOTE)
+                    return
                 await _finish(job_id, terminal_id, anchor, "succeeded", note=OWN_TASKS_NOTE if _own_tasks(screen) else "")
                 return
             if screen.get("reason") == "idle":
@@ -358,6 +379,32 @@ async def _run(job_id: str, terminal_id: str, anchor: int, settle_seconds: int) 
             await _finish(job_id, terminal_id, anchor, "failed", note=f"跟踪这一轮时出错：{exc}")
         except Exception:
             pass
+
+
+async def _report_progress(job_id: str, screen: Dict[str, Any]) -> None:
+    """Keep what the tool shows now on the running job: its log is only written when the turn ends,
+    and the agent asked for progress should see where it is (宿主 4.15.37 起显示成 screen_now)."""
+    text = _screen_text(screen, PROGRESS_CHARS)
+    if not text or _progress.get(job_id) == text or time.monotonic() - _progress_at.get(job_id, 0.0) < PROGRESS_EVERY:
+        return
+    _progress[job_id], _progress_at[job_id] = text, time.monotonic()
+
+    def write() -> None:
+        jobs = _jobs()
+        job = jobs.get(job_id)
+        if job.get("state") == "running":
+            jobs.update(job_id, meta={**(job.get("meta") or {}), "progress": text, "progress_at": time.time()})
+
+    try:
+        await asyncio.to_thread(write)
+    except Exception as exc:
+        logger.debug("[终端] 记录任务 %s 的当前画面失败: %s", job_id, exc)
+
+
+def _still_part(screen: Dict[str, Any]) -> str:
+    """The screen without the rows that keep changing (spinner, timer)."""
+    moving = {m.get("row") for m in screen.get("moving_rows") or [] if isinstance(m, dict)}
+    return "\n".join(line for row, line in enumerate(screen.get("lines") or []) if row not in moving)
 
 
 def _busy(screen: Dict[str, Any]) -> bool:

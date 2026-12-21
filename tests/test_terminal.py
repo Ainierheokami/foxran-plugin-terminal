@@ -769,12 +769,61 @@ while true; do read -p '> ' line || exit 0; echo "* done: $line"; echo '? for sh
     asyncio.run(scenario())
 
 
-def test_setup_screen_is_judged_only_for_tools_checked_on_a_real_machine():
+def test_a_setup_screen_is_a_full_screen_page_with_the_cursor_hidden_for_any_tool():
+    """Checked on the production machine (12-21): codex waits for input full-screen with the cursor shown,
+    agy's trust question and terms page hide it; a tool we have never seen gets the same judgement."""
     page = {"alt_screen": True, "cursor": {"visible": False}, "lines": ["Terms of Service"], "title": "agy"}
-    assert runner_mod._not_at_input("agy", page)
+    for driver in ("agy", "claude", "codex"):
+        assert runner_mod._not_at_input(driver, page), driver
     assert not runner_mod._not_at_input("agy", {**page, "alt_screen": False, "cursor": {"visible": True}})
-    assert not runner_mod._not_at_input("codex", page), "codex's own full-screen interface is not a setup page"
+    assert not runner_mod._not_at_input("codex", {**page, "cursor": {"visible": True}}), "codex's own input screen"
     assert not runner_mod._not_at_input("agy", {**page, "exited": True})
+
+
+@live
+def test_a_tool_whose_busy_sign_is_unknown_is_not_reported_done_while_it_spins(foxterm, project, conversations, monkeypatch, tmp_path):
+    """2026-12-21 实测：别的工具的忙碌提示（“| Working 5s (Ctrl+X to stop)”）认不出，干到一半就报“9 秒成功”。
+    只剩转圈在动时多等一会儿，中间打出新步骤就重新算；运行中的画面记在任务上，问进度时看得到。"""
+    from app.projects import background as bg
+    from app.projects.coding_runners import CodingTurn
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    monkeypatch.setattr(runner_mod, "PROGRESS_EVERY", 0)
+    (tmp_path / "bin" / "spin").write_text("""#!/bin/bash
+read -p '> ' line
+spin() { for i in $(seq 1 $1); do printf '\\r| Working %ss (Ctrl+X to stop)' $i; sleep 0.25; printf '\\r/ Working %ss (Ctrl+X to stop)' $i; sleep 0.25; done; }
+spin 6; printf '\\r\\e[K* step 1/2 ok\\n'; spin 6; printf '\\r\\e[K* step 2/2 ok\\n* ALL DONE: %s\\n' "$line"
+read -p '> ' line
+""")
+    (tmp_path / "bin" / "spin").chmod(0o755)
+    config_mod.save_config(config_mod.TerminalConfig(coding_settle_seconds=2))
+    agent = {"name": "spin", "driver": "claude", "command": "spin", "interactive_args": []}
+
+    async def scenario():
+        runner_mod.register()
+        try:
+            job = jobs.start_external(owner="terminal", session_id="webui:c2", kind="coding", display="go",
+                                      location_label="项目", max_seconds=600, max_running=9, meta={"conversation": "sp"})
+            await runner_mod.start_turn(CodingTurn(
+                job_id=job["job_id"], session_id="webui:c2", name="sp", prompt="build it", agent=dict(agent),
+                location=bg.Location(label="项目", host_cwd=str(tmp_path / "work")), resume_id="", fresh=False))
+            seen = set()
+            for _ in range(300):
+                current = jobs.get(job["job_id"])
+                seen.add((current.get("meta") or {}).get("progress") or "")
+                if current["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            assert current["state"] == "succeeded"
+            log = jobs.read(job["job_id"], 0, True)[0]
+            assert "ALL DONE: build it" in log, log
+            assert any("Working" in shown for shown in seen), "the screen while it ran was kept on the job"
+        finally:
+            runner_mod.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())
 
 
 def test_turns_left_by_a_restart_before_their_terminal_opened_are_closed(monkeypatch, tmp_path):
