@@ -50,6 +50,10 @@ TRUST_YES = re.compile(r"^\s*[>❯›]\s*(\d+\.\s*)?yes\b", re.IGNORECASE | re.M
 # 这些工具的信任问题只是“能不能读写这个目录”，开终端前已经审批过；
 # Codex 的同一个问题还决定之后要不要逐条审批，不替它答
 AUTO_TRUST_DRIVERS = ("claude", "agy")
+# 刚打开就停在全屏界面上、光标藏着：还没到输入框（agy 有新版本后第一次运行时的“条款与数据使用”页就是这样）。
+# agy 等输入时在主屏、光标可见（2026-12-21 生产实测）；别的工具的界面没核实过，先只对它判
+SETUP_SCREEN_DRIVERS = ("agy",)
+STARTUP_SETTLE_SECONDS = 20  # 刚打开时有启动动画、像在忙：最多等这么久再下结论
 STUCK_SECONDS = 180         # 一直显示在忙、画面却不动：当作停下
 OWN_TASKS_SECONDS = 600     # 还有自己后台的命令时，画面这么久没动才把新内容报上去（命令可能是不会结束的服务）
 READY_TIMEOUT_MS = 45_000
@@ -61,7 +65,7 @@ OWN_TASKS_ENDED = "它放在后台的命令结束了，但它停着没有接着�
 
 _watchers: Dict[str, asyncio.Task] = {}
 _seen: Dict[str, int] = {}  # 终端 ID -> 已经看过的最后一次输出时间
-_asking: Dict[str, Dict[str, Any]] = {}  # 停在信任问题上、还没开始第一轮的终端 -> 开它时的情况
+_asking: Dict[str, Dict[str, Any]] = {}  # 停在信任问题或启动界面上、还没开始第一轮的终端 -> 开它时的情况
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
@@ -125,11 +129,14 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
         info = await coding.live_terminal(turn.session_id, turn.name)
         asked = _asking.pop(info["id"], None) if info is not None else None
         if asked is not None and asked["opening"] == _opening(turn):
-            # 上次停在信任问题上：回答过了就接着用这个终端，重开又会再问一遍
+            # 上次停在信任问题或启动界面上：回答过了就接着用这个终端，重开又会再问一遍
             screen = await service.request("GET", f"/sessions/{info['id']}/screen")
             if TRUST.search("\n".join(screen.get("lines") or [])):
                 _asking[info["id"]] = asked
                 raise LocationError(f"终端 {info['id']} 还停在要不要信任目录的问题上，先用 terminal read/send 回答它。")
+            if _not_at_input(turn.agent["driver"], screen):
+                _asking[info["id"]] = asked
+                raise LocationError(_setup_message(f"终端 {info['id']}", info["id"], screen, still=True))
         elif info is not None and turn.fresh:
             # 重开对话：旧界面里的上下文不要了
             await service.request("DELETE", f"/sessions/{info['id']}")
@@ -146,7 +153,7 @@ async def start_turn(turn: Any) -> Dict[str, Any]:
     before = await service.request("GET", f"/sessions/{info['id']}/screen")
     if _busy(before) and int(before.get("unchanged_ms") or 0) < STUCK_SECONDS * 1000:
         raise LocationError(f"它停下后又自己接着在干活（终端 {info['id']}），现在发会打断它。等它停下系统会唤醒你，到时再发；"
-                            f"要马上打断就用 terminal send id={info['id']} 按 Escape。")
+                            f"要马上打断就用 terminal send id={info['id']} 按 Escape。\n画面最后几行：\n{_screen_text(before, 600)}")
     anchor = _anchor(before)
     items: List[Dict[str, Any]] = []
     if "\n" in turn.prompt.strip():
@@ -213,9 +220,47 @@ async def _open(turn: Any, cfg: TerminalConfig) -> tuple[Dict[str, Any], str]:
                                 f"用 terminal read/send 看清楚再回答，然后再 coding_agent send。\n画面：\n{text.strip()[-1500:]}")
         # 第一次进一个目录先问信任（选中的是“是”）；非交互模式本来就不问
         await service.request("POST", f"/sessions/{info['id']}/input", json={"items": [{"key": "Enter"}]})
-        await _ready(info["id"])
+        screen = await _ready(info["id"])
         logger.info("[终端] 终端 %s：替 %s 确认信任工作目录 %s", info["id"], agent["driver"], place.display_cwd)
+    screen = await _settle_startup(info["id"], agent["driver"], screen)
+    if _not_at_input(agent["driver"], screen):
+        # 新版本第一次运行的条款页、登录页之类：不替人选，把画面交给她
+        _asking[info["id"]] = {"opening": _opening(turn), "resume_id": resume_id}
+        logger.info("[终端] 终端 %s：%s 打开后停在启动界面上，没有发提示词", info["id"], agent["driver"])
+        raise LocationError(_setup_message(place.label, info["id"], screen))
     return info, resume_id
+
+
+def _screen_text(screen: Dict[str, Any], limit: int = 1500) -> str:
+    return "\n".join(str(line).rstrip() for line in screen.get("lines") or [] if str(line).strip())[-limit:]
+
+
+def _setup_screen(driver: str, screen: Dict[str, Any]) -> bool:
+    cursor = screen.get("cursor") or {}
+    return driver in SETUP_SCREEN_DRIVERS and bool(screen.get("alt_screen")) and cursor.get("visible") is False
+
+
+def _not_at_input(driver: str, screen: Dict[str, Any]) -> bool:
+    """刚打开、还没发过东西的界面不在输入框上：启动界面、或者一直像在忙。"""
+    return not screen.get("exited") and (_setup_screen(driver, screen) or _busy(screen))
+
+
+async def _settle_startup(terminal_id: str, driver: str, screen: Dict[str, Any]) -> Dict[str, Any]:
+    """启动动画、加载转圈过一会儿就没了；停在要人回答的界面上则一直在。"""
+    deadline = time.monotonic() + STARTUP_SETTLE_SECONDS
+    while _not_at_input(driver, screen) and time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        screen = await service.request("GET", f"/sessions/{terminal_id}/screen")
+    return screen
+
+
+def _setup_message(label: str, terminal_id: str, screen: Dict[str, Any], *, still: bool = False) -> str:
+    head = f"{label} 还停在启动界面上" if still else f"{label} 打开后停在下面这个界面上"
+    return (f"{head}，还没到能输入的地方（不是在干活），提示词没有发。终端 {terminal_id} 开着。\n"
+            "同意条款、授权数据、登录这类选择，先把画面要点告诉管理员，等他决定，不要替他选。"
+            "定了以后用 terminal send 按画面底部写的按键操作（比如写着 ↑/↓ Navigate 就用 Up/Down 移到要的那项，再按 Enter），"
+            "每按一次看一眼画面；到了输入框再 coding_agent send，会接着用这个终端。\n"
+            f"画面：\n{_screen_text(screen)}")
 
 
 async def _ready(terminal_id: str) -> Dict[str, Any]:

@@ -710,6 +710,73 @@ while true; do read -p '> ' line || exit 0; echo "* done: $line ($*)"; done
     asyncio.run(scenario())
 
 
+@live
+def test_a_terms_page_at_startup_is_handed_over_not_typed_into(foxterm, project, conversations, monkeypatch, tmp_path):
+    """2026-12-21: agy 新版本第一次运行停在全屏“条款与数据使用”页，插件说它“停下后又自己接着在干活”，
+    她在页面上乱按了四分钟。现在画面交给她，提示词不发，回答后接着用这个终端。"""
+    from app.projects import background as bg
+    from app.projects.coding_runners import CodingTurn
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    monkeypatch.setattr(runner_mod, "_asking", {})
+    monkeypatch.setattr(runner_mod, "STARTUP_SETTLE_SECONDS", 2)
+    (tmp_path / "bin" / "agy").write_text("""#!/bin/bash
+printf '\\e[?1049h\\e[?25l\\e[H'
+printf 'Terms of Service & Data Use\\n\\n  > [ ] Yes, I agree to share my data\\n\\n    [Previous]      [Done]\\n\\n  ↑/↓ Navigate · enter Toggle\\n'
+read -s -n 1 key
+printf '\\e[?1049l\\e[?25h'
+while true; do read -p '> ' line || exit 0; echo "* done: $line"; echo '? for shortcuts'; done
+""")
+    (tmp_path / "bin" / "agy").chmod(0o755)
+    config_mod.save_config(config_mod.TerminalConfig(coding_settle_seconds=2))
+    agent = {"name": "agy", "driver": "agy", "command": "agy", "interactive_args": []}
+
+    async def turn(prompt):
+        job = jobs.start_external(owner="terminal", session_id="webui:c1", kind="coding", display=prompt,
+                                  location_label="项目", max_seconds=600, max_running=9, meta={"conversation": "srv"})
+        started = await runner_mod.start_turn(CodingTurn(
+            job_id=job["job_id"], session_id="webui:c1", name="srv", prompt=prompt, agent=dict(agent),
+            location=bg.Location(label="项目", host_cwd=str(tmp_path / "work")), resume_id="", fresh=False))
+        return job["job_id"], started
+
+    async def scenario():
+        runner_mod.register()
+        try:
+            with pytest.raises(locations_mod.LocationError) as first:
+                await turn("fix the upload")
+            message = str(first.value)
+            assert "不是在干活" in message and "Terms of Service" in message and "管理员" in message, message
+            assert "接着在干活" not in message
+            [info] = (await service_mod.request("GET", "/sessions"))["sessions"]
+            screen = await service_mod.request("GET", f"/sessions/{info['id']}/screen")
+            assert "fix the upload" not in "\n".join(screen["lines"]), "the prompt is not typed into the page"
+            with pytest.raises(locations_mod.LocationError, match="还停在启动界面上"):
+                await turn("again")
+            await service_mod.request("POST", f"/sessions/{info['id']}/input", json={"items": [{"key": "Enter"}]})
+            await asyncio.sleep(1)
+            job_id, started = await turn("fix the upload")
+            assert started["meta"]["terminal_id"] == info["id"], "the answered terminal is reused"
+            for _ in range(100):
+                if jobs.get(job_id)["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            assert "* done: fix the upload" in jobs.read(job_id, 0, True)[0]
+        finally:
+            runner_mod.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())
+
+
+def test_setup_screen_is_judged_only_for_tools_checked_on_a_real_machine():
+    page = {"alt_screen": True, "cursor": {"visible": False}, "lines": ["Terms of Service"], "title": "agy"}
+    assert runner_mod._not_at_input("agy", page)
+    assert not runner_mod._not_at_input("agy", {**page, "alt_screen": False, "cursor": {"visible": True}})
+    assert not runner_mod._not_at_input("codex", page), "codex's own full-screen interface is not a setup page"
+    assert not runner_mod._not_at_input("agy", {**page, "exited": True})
+
+
 def test_turns_left_by_a_restart_before_their_terminal_opened_are_closed(monkeypatch, tmp_path):
     from app.projects import background as bg
 
