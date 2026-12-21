@@ -1089,3 +1089,44 @@ read -p '> ' line
 
     service_mod._client = None
     asyncio.run(scenario())
+
+
+@live
+def test_waiting_for_text_that_never_comes_returns_once_the_screen_stands_still(foxterm, project, monkeypatch, tmp_path):
+    from app.projects import background as bg
+
+    monkeypatch.setattr(tools_mod, "PATTERN_STALL_MS", 3000)
+    monkeypatch.setattr(tools_mod, "PATTERN_CHUNK_SECONDS", 2)
+    watch = sys.modules[tools_mod.__name__.rsplit(".", 1)[0] + ".watch"]
+    monkeypatch.setattr(watch, "UNTIL_STALL_SECONDS", 3)
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    (project.root / "asker").write_text("#!/bin/bash\necho working; sleep 2; read -p 'Continue? (y/n) ' a\necho \"got $a\"\nsleep 60\n")
+    (project.root / "asker").chmod(0o755)
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="webui:p1", platform="webui")
+
+    async def scenario():
+        watch.register()
+        try:
+            opened = await tool.execute(session_ctx=ctx, action="open", command="./asker")
+            tid = opened.metadata["terminal_id"]
+            started = time.time()
+            waited = await tool.execute(session_ctx=ctx, action="wait", id=tid, wait_for="^exit 0", timeout=120)
+            took = time.time() - started
+            assert waited.success and "还没出现「^exit 0」" in waited.data and "Continue? (y/n)" in waited.data, waited.data
+            assert 4 < took < 20, took
+            found = await tool.execute(session_ctx=ctx, action="send", id=tid, text="y", keys=["Enter"],
+                                       wait_for="^got y", timeout=30)
+            assert "got y" in found.data and "还没出现" not in found.data
+            bg_wait = await tool.execute(session_ctx=ctx, action="wait", id=tid, wait_for="^never", background=True)
+            for _ in range(200):
+                if jobs.get(bg_wait.data["job_id"])["state"] != "running":
+                    break
+                await asyncio.sleep(0.1)
+            assert "还没出现" in jobs.read(bg_wait.data["job_id"], 0, True)[0]
+        finally:
+            watch.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())

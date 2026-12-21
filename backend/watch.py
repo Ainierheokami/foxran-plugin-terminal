@@ -31,6 +31,7 @@ DEFAULT_SETTLE_MS = 5000
 MIN_SETTLE_MS = 2000
 FOLLOW_UPS = 2               # 停下后又有新内容，最多再唤醒几次
 FOLLOW_UP_WINDOW = 1800      # 秒：停下后多久以内的新内容还算这件事的
+UNTIL_STALL_SECONDS = 60     # 等某段文字：画面停这么久、看不出在忙，就先回来说没等到
 STARTING_GRACE = 30          # 秒：任务建好、还没开始盯的这段时间，重启接回时不当丢失
 
 STOPPED_NOTE = ("画面停下来了（{seconds} 秒没变，看不出还在忙）。上面是从你发送那里开始的画面：看清它是做完了、"
@@ -204,7 +205,7 @@ async def _run(job_id: str) -> None:
                 continue
             if rules.get("until"):
                 # 要等的东西还没出来：画面停住很久才回来说
-                if reason == "idle" and still >= runner.STUCK_SECONDS:
+                if reason == "idle" and still >= UNTIL_STALL_SECONDS:
                     await _finish(job_id, "succeeded",
                                   note=NOT_FOUND_NOTE.format(seconds=int(still), pattern=rules["until"]))
                     return

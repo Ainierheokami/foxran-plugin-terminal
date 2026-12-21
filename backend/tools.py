@@ -60,6 +60,9 @@ class TerminalInput(ToolInputSchema):
 
 # 每个终端上次返回给模型的画面，用来省掉重复的整屏
 _last_seen: Dict[str, Dict[str, Any]] = {}
+# wait_for 等的字没出来、画面却停了：分段等，停够这么久就先回来让她看
+PATTERN_CHUNK_SECONDS = 15
+PATTERN_STALL_MS = 30_000
 
 
 def _fail(kwargs: Dict[str, Any], message: str) -> ToolResult:
@@ -68,6 +71,27 @@ def _fail(kwargs: Dict[str, Any], message: str) -> ToolResult:
 
 def _ok(kwargs: Dict[str, Any], text: str, data: Optional[Dict[str, Any]] = None) -> ToolResult:
     return ToolResult("terminal", True, data=text, parameters=kwargs, metadata=data or {})
+
+
+async def _keep_waiting(terminal_id: str, screen: Dict[str, Any], args: Any, cfg: TerminalConfig,
+                        deadline: float) -> Dict[str, Any]:
+    """Waiting for text in chunks: stop early when the screen has stood still a while and does not look busy."""
+    from .runner import _busy
+
+    waited = int(screen.get("waited_ms") or 0)
+    while screen.get("reason") == "timeout" and not screen.get("exited"):
+        left = deadline - time.time()
+        if left < 1:
+            break
+        if int(screen.get("unchanged_ms") or 0) >= PATTERN_STALL_MS and not _busy(screen):
+            screen["reason"] = "pattern_stalled"
+            break
+        screen = await service.request("POST", f"/sessions/{terminal_id}/wait", timeout=left + 15, json={
+            "idle_ms": args.idle_ms or cfg.wait_idle_ms, "pattern": args.wait_for,
+            "timeout_ms": int(min(left, PATTERN_CHUNK_SECONDS) * 1000), "history": SCROLLED_CAP})
+        waited += int(screen.get("waited_ms") or 0)
+    screen["waited_ms"] = waited
+    return screen
 
 
 def _background_result(kwargs: Dict[str, Any], job: Dict[str, Any], terminal_id: str) -> ToolResult:
@@ -160,6 +184,9 @@ def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "", com
         return f"状态：全屏程序在定时刷新整个画面，这是其中一帧{took}。要等特定内容用 wait_for。"
     if reason == "idle":
         return f"状态：运行中，画面 {unchanged} 秒没变{took}"
+    if reason == "pattern_stalled":
+        return (f"状态：还没出现「{pattern}」，画面已 {unchanged} 秒没变、也看不出在忙{took}。"
+                "它可能在等输入、走了别的分支，或者要等的字写得不对：看画面判断；还要等就再 wait，要很久的用 background=true。")
     if reason == "timeout":
         if pattern:
             hint = f"还没出现「{pattern}」"
@@ -578,11 +605,16 @@ class TerminalTool(BaseTool):
             }
             if command_mode:
                 body["wait"].update(_command_wait(meta, cfg, commands=len(submitted)))
+            elif args.wait_for:
+                body["wait"]["timeout_ms"] = min(timeout, PATTERN_CHUNK_SECONDS) * 1000
+        deadline = time.time() + timeout
         if status_callback and args.wait:
             await status_callback("running", f"终端 {args.id}：已输入，" + ("等命令结束" if command_mode else "等画面停下"))
         result = await service.request("POST", f"/sessions/{args.id}/input", json=body, timeout=timeout + 15)
         if not args.wait:
             return _ok(kwargs, f"已发送到终端 {args.id}（没有等待）。")
+        if args.wait_for and not command_mode:
+            result = await _keep_waiting(args.id, result, args, cfg, deadline)
         return _ok(kwargs, render(info, result, reason=result.get("reason", ""), pattern=args.wait_for,
                                   command_mode=command_mode))
 
@@ -680,7 +712,12 @@ class TerminalTool(BaseTool):
             command_mode = not now.get("alt_screen") and not shell.at_prompt(meta, now)
             if command_mode:
                 body.update(_command_wait(meta, cfg, commands=1))
+        deadline = time.time() + timeout
+        if args.wait_for and not command_mode:
+            body["timeout_ms"] = min(timeout, PATTERN_CHUNK_SECONDS) * 1000
         screen = await service.request("POST", f"/sessions/{args.id}/wait", timeout=timeout + 15, json=body)
+        if args.wait_for and not command_mode:
+            screen = await _keep_waiting(args.id, screen, args, cfg, deadline)
         return _ok(kwargs, render(info, screen, reason=screen.get("reason", ""), pattern=args.wait_for,
                                   command_mode=command_mode))
 
