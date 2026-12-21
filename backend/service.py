@@ -19,7 +19,7 @@ logger = setup_logger(__name__)
 
 SERVICE = "foxterm"
 # 和 bin/ 里预编译的 foxterm 版本一致（native/Cargo.toml）
-FOXTERM_VERSION = "1.1.0"
+FOXTERM_VERSION = "1.1.1"
 _client: Optional[httpx.AsyncClient] = None
 _version_checked = False
 

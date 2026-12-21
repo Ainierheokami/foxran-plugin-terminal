@@ -719,6 +719,23 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+/// On Windows a process started with CREATE_NEW_PROCESS_GROUP (as the host starts its services)
+/// ignores Ctrl+C, and its children inherit that: the shells and programs in our terminals would
+/// never stop on Ctrl+C. Turn normal Ctrl+C handling back on before starting any of them.
+#[cfg(windows)]
+fn allow_ctrl_c_for_children() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    unsafe {
+        SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_ctrl_c_for_children() {}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -726,6 +743,7 @@ async fn main() {
         println!("foxterm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    allow_ctrl_c_for_children();
     let port: u16 = arg_value(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(7681);
     let max_sessions: usize = arg_value(&args, "--max-sessions").and_then(|p| p.parse().ok()).unwrap_or(32);
     let token = std::env::var("FOXTERM_TOKEN").unwrap_or_default();
