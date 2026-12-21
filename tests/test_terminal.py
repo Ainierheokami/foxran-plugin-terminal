@@ -1001,3 +1001,91 @@ def test_only_admins_may_touch_an_open_host_terminal(monkeypatch, meta, guarded)
     assert "只有超管" not in str(_run(tool, ctx, action="read", id="t1").error)
     ctx.is_subagent = True
     assert not guarded or "子代理" in _run(tool, ctx, action="read", id="t1").error
+
+
+@live
+def test_background_watch_drives_any_interactive_program(foxterm, project, monkeypatch, tmp_path):
+    """terminal send/wait background=true：别的程序（不认识的忙碌提示、中途问问题、停下后自己又干了点）
+    交给后台盯着，停下了才结束任务（宿主据此唤醒她），问进度看得到当前画面。"""
+    from app.projects import background as bg
+
+
+    jobs = bg.BackgroundJobs(tmp_path / "jobs")
+    monkeypatch.setattr(bg, "_store", jobs)
+    monkeypatch.setattr(runner_mod, "PROGRESS_EVERY", 0)
+    watch = sys.modules[tools_mod.__name__.rsplit(".", 1)[0] + ".watch"]
+    (project.root / "slowtui").write_text("""#!/bin/bash
+read -p '> ' line
+for i in 1 2 3 4 5 6 7 8; do printf '\\r| Working %ss (Ctrl+X to stop)' $i; sleep 0.5; printf '\\r/ Working %ss (Ctrl+X to stop)' $i; sleep 0.5; done
+printf '\\r\\e[K* DONE: %s\\n' "$line"
+read -p 'Overwrite config? (y/n) ' answer
+echo "* answered $answer"
+sleep 4
+echo "* also cleaned up the cache"
+read -p '> ' line
+""")
+    (project.root / "slowtui").chmod(0o755)
+    tool = tools_mod.TerminalTool()
+    ctx = SimpleNamespace(session_id="webui:w1", platform="webui")
+
+    async def until_done(job_id, seconds=40):
+        for _ in range(seconds * 10):
+            if jobs.get(job_id)["state"] != "running":
+                return jobs.get(job_id)
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"still running: {jobs.read(job_id, 0, True)[0]}")
+
+    async def scenario():
+        watch.register()
+        try:
+            opened = await tool.execute(session_ctx=ctx, action="open", command="./slowtui")
+            assert opened.success, opened.error
+            tid = opened.metadata["terminal_id"]
+            started = await tool.execute(session_ctx=ctx, action="send", id=tid, text="build it", keys=["Enter"],
+                                         background=True, busy=r"Ctrl\+X to stop", idle_ms=2000)
+            assert started.success, started.error
+            assert started.data["state"] == "running" and started.data["async_continuation"]["poll_tool"] == "background_job"
+            job_id = started.data["job_id"]
+            again = await tool.execute(session_ctx=ctx, action="send", id=tid, text="x", background=True)
+            assert not again.success and "已经在后台盯着" in again.error
+            seen = set()
+            for _ in range(30):
+                seen.add((jobs.get(job_id).get("meta") or {}).get("progress") or "")
+                await asyncio.sleep(0.1)
+            assert any("Working" in shown for shown in seen), "progress while it ran"
+            done = await until_done(job_id)
+            log = jobs.read(job_id, 0, True)[0]
+            assert done["state"] == "succeeded" and "DONE: build it" in log and "Overwrite config? (y/n)" in log, log
+            assert "画面停下来了" in log
+
+            answered = await tool.execute(session_ctx=ctx, action="send", id=tid, text="y", keys=["Enter"],
+                                          background=True, idle_ms=2000)
+            job2 = answered.data["job_id"]
+            await until_done(job2)
+            assert "answered y" in jobs.read(job2, 0, True)[0]
+            assert "also cleaned up" not in jobs.read(job2, 0, True)[0], "stopped before it carried on"
+            await asyncio.sleep(7)
+            assert await watch.follow_up() == 1
+            assert "also cleaned up the cache" in jobs.read(job2, 0, True)[0]
+            assert await watch.follow_up() == 0, "reported once"
+
+            shell = await tool.execute(session_ctx=ctx, action="open")
+            sid = shell.metadata["terminal_id"]
+            ran = await tool.execute(session_ctx=ctx, action="send", id=sid, text="sleep 3; echo FIN-$((1+1)); (exit 4)\n",
+                                     background=True)
+            finished = await until_done(ran.data["job_id"])
+            assert finished["exit_code"] == 4 and finished["state"] == "failed"
+            assert "FIN-2" in jobs.read(ran.data["job_id"], 0, True)[0]
+            await tool.execute(session_ctx=ctx, action="send", id=sid, text="sleep 2; echo READY-NOW; sleep 30\n", wait=False)
+            waited = await tool.execute(session_ctx=ctx, action="wait", id=sid, wait_for="^READY-NOW", background=True)
+            assert waited.success, waited.error
+            found = await until_done(waited.data["job_id"])
+            assert "要等的内容出现了" in jobs.read(found["job_id"], 0, True)[0]
+            cancelled = await tool.execute(session_ctx=ctx, action="wait", id=sid, background=True)
+            watch.cancel(jobs.get(cancelled.data["job_id"]))
+            assert (await until_done(cancelled.data["job_id"]))["state"] == "cancelled"
+        finally:
+            watch.unregister()
+
+    service_mod._client = None
+    asyncio.run(scenario())

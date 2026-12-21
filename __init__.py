@@ -7,7 +7,7 @@
 from app.logger import setup_logger
 
 from .backend.api import router
-from .backend import runner
+from .backend import runner, watch
 from .backend.coding import start_sweeper, stop_sweeper
 from .backend.service import close_client, ensure_token
 from .backend.tools import TOOLS, close_session_terminals
@@ -24,6 +24,8 @@ async def startup() -> None:
     start_sweeper()
     # coding_agent 的每一轮可以改在终端里用工具自己的界面跑（设置里可关）
     runner.register()
+    # terminal send/wait background=true：后台盯着画面，停下了唤醒会话
+    watch.register()
     # 会话被删除时先关掉它的终端，免得 shell 占着会话目录删不掉
     try:
         from app.runtime.session_resources import register_release_hook
@@ -42,6 +44,7 @@ async def shutdown() -> None:
     else:
         unregister_release_hook(HOOK_NAME)
     runner.unregister()
+    watch.unregister()
     stop_sweeper()
     await close_client()
 

@@ -161,6 +161,10 @@ async def sweep_once() -> int:
 
     await runner.adopt_orphans()
     await runner.follow_up()
+    from . import watch
+
+    await watch.adopt()
+    await watch.follow_up()
     await _forget_dead_terminals()
     alive: Dict[str, bool] = {}
     if service.is_running():

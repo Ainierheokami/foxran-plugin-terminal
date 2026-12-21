@@ -43,9 +43,16 @@ class TerminalInput(ToolInputSchema):
         "F1–F12、Space；组合键 C-c（Ctrl+C）、C-d、M-x（Alt+x）、S-Tab、C-Left；单个字符如 q、y、:。"))
     paste: bool = Field(False, description="send：按粘贴方式送入多行文字（程序支持时不会逐行执行）。")
     wait: bool = Field(True, description="send：发完是否等画面停下再返回，默认是。")
+    background: bool = Field(False, description=(
+        "send/wait：不在这里等，交给后台盯着画面，返回后台任务号；画面停下（idle_ms 没变、看不出在忙）、程序退出、"
+        "wait_for 出现、shell 命令结束或看着卡住时系统唤醒你。程序要干很久时用（编程工具在干活、编译、安装），"
+        "不用反复 read；中途问进度用 background_job status 看当前画面，不想等了用 background_job cancel（程序不受影响）。"))
+    busy: str = Field("", description=(
+        "background 时：画面上出现这段（正则）说明它还在忙，不要当成停下。不认识的程序先 read 看看它忙的时候显示什么，"
+        "比如 'Ctrl\\+X to stop'、'Thinking'；常见的 esc to interrupt、行首转圈已经认得。"))
     wait_for: str = Field("", description="send/wait：等到这段文字（正则，^ $ 按行）新出现为止，而不是等画面停下。")
-    idle_ms: Optional[int] = Field(None, description="send/wait：画面多少毫秒不变算停下，默认 1500。")
-    timeout: Optional[int] = Field(None, description="send/wait：最多等多少秒，默认 30，上限见配置。")
+    idle_ms: Optional[int] = Field(None, description="send/wait：画面多少毫秒不变算停下，默认 1500；background 默认 5000。")
+    timeout: Optional[int] = Field(None, description="send/wait：最多等多少秒，默认 30，上限见配置；background 时是后台最多盯多久，默认用后台任务的时限。")
     history: int = Field(0, description="read：另外返回屏幕上方多少行滚动历史（最多 2000）。")
     cols: Optional[int] = Field(None, description="open/resize：列数。")
     rows: Optional[int] = Field(None, description="open/resize：行数。")
@@ -61,6 +68,19 @@ def _fail(kwargs: Dict[str, Any], message: str) -> ToolResult:
 
 def _ok(kwargs: Dict[str, Any], text: str, data: Optional[Dict[str, Any]] = None) -> ToolResult:
     return ToolResult("terminal", True, data=text, parameters=kwargs, metadata=data or {})
+
+
+def _background_result(kwargs: Dict[str, Any], job: Dict[str, Any], terminal_id: str) -> ToolResult:
+    """A host background-job result (status, continuation contract): the host wakes the session when it ends."""
+    from app.projects.background import get_jobs
+    from app.tools.core.background_jobs import job_result
+
+    result = job_result("terminal", get_jobs().get(job["job_id"]))
+    result.data["terminal_id"] = terminal_id
+    result.data["note_terminal"] = (f"已交给后台盯着终端 {terminal_id}。停下、退出或看着卡住时系统会唤醒你，结果里是从这次发送开始的画面；"
+                                    "在这之前不要反复 read。")
+    result.parameters = kwargs
+    return result
 
 
 def _session_id(session_ctx: Any) -> str:
@@ -134,7 +154,8 @@ def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "", com
                 "多半在等输入（看光标所在行的提示），也可能在安静地算。要回答就 send；要接着等就 wait，会一直等到命令结束。")
     if reason == "partial":
         return (f"状态：画面其余部分已稳定，只有 {moving} 还在动（转圈、进度条或计时）{took}。"
-                "要等它跑完：shell 里的命令用 wait（等命令结束），全屏程序用 wait_for 等某段文字出现。")
+                "要等它跑完：shell 里的命令用 wait（等命令结束），全屏程序用 wait_for 等某段文字出现；"
+                "要很久的就 wait background=true 交给后台，停下了唤醒你。")
     if reason == "refreshing":
         return f"状态：全屏程序在定时刷新整个画面，这是其中一帧{took}。要等特定内容用 wait_for。"
     if reason == "idle":
@@ -148,7 +169,7 @@ def _state_line(screen: Dict[str, Any], reason: str = "", pattern: str = "", com
             hint = "画面还在变化"
         where = f"；在动的是 {moving}" if moving else ""
         follow = "再 wait 会接着等到命令结束" if command_mode and not pattern else "可以再 wait，或先看画面判断"
-        return f"状态：等到上限，{hint}{took}{where}。{follow}。"
+        return f"状态：等到上限，{hint}{took}{where}。{follow}；还要很久的话用 wait background=true 交给后台盯着，停下了唤醒你。"
     return f"状态：运行中，画面已 {unchanged} 秒没变"
 
 
@@ -349,8 +370,9 @@ class TerminalTool(BaseTool):
     description: str = (
         "真实的交互终端（伪终端 + 完整终端模拟），能跑 shell、需要输入确认的命令和全屏程序（vim、htop、less、Claude Code 的界面等）。"
         "open 在 SSH 目标或会话绑定的宿主机项目里开一个终端（没绑项目时开在本会话的沙盒容器里，和 run_command 同一个环境，目录 /workspace），返回 id；open coding=<对话名> 把 coding_agent 的编程对话切到终端里交互地接着做；"
-        "send 敲文字和按键，默认等画面停下后返回屏幕；"
-        "wait_for 可以等某段文字出现；read 读屏（history 看滚动历史）；用完 close。"
+        "send 敲文字和按键（keys 支持方向键、Tab、Esc、F1–F12、C-c 这类组合键，能操作任何交互界面：菜单、确认框、编辑器、别的 AI 工具），默认等画面停下后返回屏幕；"
+        "wait_for 可以等某段文字出现；要干很久的，send 或 wait 加 background=true 交给后台盯着，停下了系统唤醒你；"
+        "read 读屏（history 看滚动历史）；用完 close。"
         "一次性的命令仍用 run_command（更省）；要交互、要看界面、要持续操作一个程序时才用终端。"
         "操作员能在 WebUI 的“终端”页实时看到并接管。"
     )
@@ -526,6 +548,11 @@ class TerminalTool(BaseTool):
             return _fail(kwargs, "send 要有 text 或 keys")
         meta = info.get("meta") or {}
         await self._check_lines(args, cfg, session_ctx, info, meta)
+        if args.background:
+            return await self._send_background(args, cfg, session_ctx, info, meta, kwargs)
+        from . import watch
+
+        watch.typed(args.id)
 
         command_mode = False
         submitted = _submitted_lines(args.text, args.keys, "")
@@ -559,6 +586,35 @@ class TerminalTool(BaseTool):
         return _ok(kwargs, render(info, result, reason=result.get("reason", ""), pattern=args.wait_for,
                                   command_mode=command_mode))
 
+    async def _send_background(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any,
+                               info: Dict[str, Any], meta: Dict[str, Any], kwargs) -> ToolResult:
+        from . import watch
+
+        session_id = _session_id(session_ctx)
+        if (busy := watch.running_for(args.id, session_id)) is not None:
+            return _fail(kwargs, f"终端 {args.id} 已经在后台盯着（任务 {busy['job_id']}），等它唤醒你，"
+                                 "或先 background_job cancel 再发。要马上输入就用不带 background 的 send。")
+        before = await service.request("GET", f"/sessions/{args.id}/screen")
+        submitted = _submitted_lines(args.text, args.keys, "")
+        command_mode = bool(submitted) and _is_shell(meta) and shell.at_prompt(meta, before)
+        shown = args.text.strip() or " ".join(str(k) for k in args.keys)
+        job = await watch.begin(session_id, info, before, display=f"终端 {args.id}：{shown[:200]}", busy=args.busy,
+                                until=args.wait_for, idle_ms=args.idle_ms, timeout=args.timeout, command=command_mode)
+        items: List[Dict[str, Any]] = []
+        if args.text:
+            items.append({"text": args.text, "paste": args.paste})
+        items.extend({"key": str(key)} for key in args.keys)
+        try:
+            await service.request("POST", f"/sessions/{args.id}/input", json={"items": items})
+        except Exception:
+            from app.projects.background import get_jobs
+
+            get_jobs().discard_external(job["job_id"])
+            raise
+        watch.typed(args.id)
+        watch.start(job["job_id"])
+        return _background_result(kwargs, job, args.id)
+
     async def _check_lines(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any,
                            info: Dict[str, Any], meta: Dict[str, Any]) -> None:
         kind = str(meta.get("kind") or "project")
@@ -591,6 +647,22 @@ class TerminalTool(BaseTool):
 
     async def _wait(self, args: TerminalInput, cfg: TerminalConfig, session_ctx: Any, kwargs, status_callback) -> ToolResult:
         info = await _owned(session_ctx, args.id)
+        if args.background:
+            from . import watch
+
+            if info.get("exited"):
+                return _fail(kwargs, f"终端 {args.id} 里的程序已经退出了，用 read 看最后的画面。")
+            if (busy := watch.running_for(args.id, _session_id(session_ctx))) is not None:
+                return _fail(kwargs, f"终端 {args.id} 已经在后台盯着（任务 {busy['job_id']}），等它唤醒你就行。")
+            meta = info.get("meta") or {}
+            now = await service.request("GET", f"/sessions/{args.id}/screen")
+            command_mode = _is_shell(meta) and bool(meta.get("prompt_regex")) and not now.get("alt_screen") \
+                and not shell.at_prompt(meta, now)
+            job = await watch.begin(_session_id(session_ctx), info, now, display=f"终端 {args.id}：等它停下",
+                                    busy=args.busy, until=args.wait_for, idle_ms=args.idle_ms, timeout=args.timeout,
+                                    command=command_mode)
+            watch.start(job["job_id"])
+            return _background_result(kwargs, job, args.id)
         timeout = self._timeout(args, cfg)
         if status_callback:
             await status_callback("running", f"终端 {args.id}：等待中")
